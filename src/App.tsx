@@ -4398,7 +4398,10 @@ export function App() {
               </div>
             </div>
             <p className="text-[#6B7280] leading-relaxed">
-              整合 Ghostscript WASM、pdf.js 與 pdf-lib 引擎，支援壓縮、合併拆分、貝氏編號、裁切白邊、審閱雲朵框標註、比例尺測量與版本比對。
+              整合 Ghostscript WASM、pdf.js、pdf-lib 與 Tesseract.js 引擎，提供壓縮、合併拆分、貝氏編號、裁切白邊、審閱雲朵框、比例尺測量、版本比對、手寫簽名、塗黑遮罩與 OCR 辨識。
+            </p>
+            <p className="text-[11px] text-[#6B7280] bg-[#F8FAFC] border border-[#E2E8F0] rounded-xs p-2.5 leading-relaxed">
+              授權條款：AGPL-3.0 開源授權。所有文件皆於您的裝置本機處理，不上傳雲端；重要文件編輯前請自行保留備份。
             </p>
             <div className="flex justify-end">
               <button
