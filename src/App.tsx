@@ -9,6 +9,7 @@ import {
   ChevronDown,
   Crop,
   Download,
+  Eye,
   EyeOff,
   FileDiff,
   FileImage,
@@ -17,8 +18,10 @@ import {
   Hand,
   Hash,
   Highlighter,
+  Home,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   Loader2,
   Lock,
   Maximize2,
@@ -39,6 +42,7 @@ import {
   Scissors,
   Search,
   Share2,
+  SlidersHorizontal,
   Smartphone,
   Stamp,
   Trash2,
@@ -1085,8 +1089,64 @@ export function App() {
         }}
       />
 
-      {/* 1. Top Menu & File Bar (Adobe-style) */}
-      <header className="h-9 shrink-0 bg-[#F8F9FA] border-b border-[#E5E7EB] px-3 flex items-center justify-between gap-2 text-xs">
+      {/* 0. Mobile App Top Bar (< lg) */}
+      <header className="lg:hidden h-13 shrink-0 bg-white border-b border-[#E5E7EB] px-3.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img
+            src="./icon-192.png"
+            alt="SnapPDF"
+            className="h-7 w-7 rounded-md shrink-0 shadow-xs"
+          />
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold text-[#111827] leading-tight">
+              {activeFile ? activeFile.name : 'SnapPDF'}
+            </div>
+            <div className="text-[10px] text-[#C81432] font-medium leading-tight">
+              {TOOL_RIBBON.find((t) => t.id === activeTool)?.label}
+              {totalSidebarPages > 0 ? ` · ${activePageIndex + 1}/${totalSidebarPages} 頁` : ''}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {activeFile && (
+            <>
+              <button
+                type="button"
+                aria-label="搜尋內文"
+                onClick={() => {
+                  setTopView('document');
+                  setMobilePane('canvas');
+                  setIsSearchOpen((v) => !v);
+                  setTimeout(() => searchInputRef.current?.focus(), 50);
+                }}
+                className="p-2 rounded-full text-[#4B5563] hover:bg-[#F1F5F9] cursor-pointer"
+              >
+                <Search className="h-4.5 w-4.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="關閉檔案"
+                onClick={closeActiveFile}
+                className="p-2 rounded-full text-[#6B7280] hover:bg-[#F1F5F9] cursor-pointer"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => openPdfInputRef.current?.click()}
+            className="brass-btn rounded-full px-3.5 py-1.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            開啟
+          </button>
+        </div>
+      </header>
+
+      {/* 1. Desktop Top Menu & File Bar (Adobe-style, lg+) */}
+      <header className="hidden lg:flex h-9 shrink-0 bg-[#F8F9FA] border-b border-[#E5E7EB] px-3 items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-3 min-w-0">
           <div className="relative flex items-center gap-0.5 text-[11px] text-[#4B5563]">
             {openMenu && (
@@ -1640,10 +1700,10 @@ export function App() {
         </div>
       </header>
 
-      {/* 2. Adobe Acrobat Style Primary Toolbar (首頁 | 工具 | 文件 + Quick Controls) */}
+      {/* 2. Desktop Adobe Acrobat Style Primary Toolbar (lg+) */}
       <nav
         aria-label="主工具列"
-        className="h-11 shrink-0 bg-white border-b border-[#D1D5DB] px-3 flex items-center justify-between gap-3 overflow-x-auto"
+        className="hidden lg:flex h-11 shrink-0 bg-white border-b border-[#D1D5DB] px-3 items-center justify-between gap-3 overflow-x-auto"
       >
         <div className="flex items-center gap-1 shrink-0 h-full">
           {(
@@ -1952,30 +2012,6 @@ export function App() {
       {/* VIEW C: DOCUMENT 3-PANE EDITOR */}
       {topView === 'document' && (
         <>
-          {/* Mobile Pane Switcher (< lg) */}
-          <div className="lg:hidden shrink-0 bg-[#F1F5F9] border-b border-[#D1D5DB] grid grid-cols-3 text-xs">
-        {(
-          [
-            { id: 'pages', label: `頁面 (${totalSidebarPages})` },
-            { id: 'canvas', label: '文件畫布' },
-            { id: 'inspector', label: '工具設定' },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setMobilePane(tab.id)}
-            className={`py-2 text-center border-b-2 transition-colors cursor-pointer ${
-              mobilePane === tab.id
-                ? 'border-[#C81432] text-[#A80F28] bg-[#E2E8F0]'
-                : 'border-transparent text-[#6B7280]'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
       {/* 3. Main 3-Pane Adobe-Style Workspace */}
       <div className="flex-1 min-h-0 flex relative">
         {/* LEFT PANE: Page Thumbnails (with Drag & Drop reorder in Organize mode) */}
@@ -4331,8 +4367,78 @@ export function App() {
         </div>
       )}
 
-      {/* 4. Bottom Status Bar */}
-      <footer className="h-7 shrink-0 bg-[#F8F9FA] border-t border-[#D1D5DB] px-3 flex items-center justify-between font-mono text-[10px] text-[#6B7280]">
+      {/* 4. Mobile Native Bottom Tab Bar (< lg) */}
+      <nav
+        aria-label="手機版導覽列"
+        className="lg:hidden shrink-0 bg-white border-t border-[#E5E7EB] grid grid-cols-5 pb-[env(safe-area-inset-bottom)]"
+      >
+        {(
+          [
+            {
+              id: 'home',
+              label: '首頁',
+              icon: Home,
+              active: topView === 'home',
+              onClick: () => setTopView('home'),
+            },
+            {
+              id: 'tools',
+              label: '工具',
+              icon: LayoutGrid,
+              active: topView === 'tools',
+              onClick: () => setTopView('tools'),
+            },
+            {
+              id: 'pages',
+              label: totalSidebarPages > 0 ? `頁面(${totalSidebarPages})` : '頁面',
+              icon: Layers,
+              active: topView === 'document' && mobilePane === 'pages',
+              onClick: () => {
+                setTopView('document');
+                setMobilePane('pages');
+              },
+            },
+            {
+              id: 'canvas',
+              label: '預覽',
+              icon: Eye,
+              active: topView === 'document' && mobilePane === 'canvas',
+              onClick: () => {
+                setTopView('document');
+                setMobilePane('canvas');
+              },
+            },
+            {
+              id: 'inspector',
+              label: '設定',
+              icon: SlidersHorizontal,
+              active: topView === 'document' && mobilePane === 'inspector',
+              onClick: () => {
+                setTopView('document');
+                setMobilePane('inspector');
+              },
+            },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={tab.onClick}
+              className={`py-2 flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                tab.active ? 'text-[#C81432]' : 'text-[#6B7280]'
+              }`}
+            >
+              <Icon className="h-5 w-5" />
+              <span className="text-[10px] font-medium">{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* 5. Desktop Bottom Status Bar (lg+) */}
+      <footer className="hidden lg:flex h-7 shrink-0 bg-[#F8F9FA] border-t border-[#D1D5DB] px-3 items-center justify-between font-mono text-[10px] text-[#6B7280]">
         <div className="flex items-center gap-3">
           <span>
             {totalSidebarPages > 0
