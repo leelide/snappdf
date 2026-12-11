@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Microsoft JhengHei UI", "Segoe UI", "Barlow Condensed", "Noto Sans TC", sans-serif;
+  --font-mono: Consolas, "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-sans: "Microsoft JhengHei UI", "Microsoft JhengHei", "PingFang TC", "Segoe UI", "Noto Sans TC", system-ui, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: #f3f4f6;
+    color: #1f2937;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-font-smoothing: subpixel-antialiased;
+    text-rendering: optimizeLegibility;
+  }
+}
+
+/* Clean light studio scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.brass-btn {
+  background: linear-gradient(180deg, #e03146 0%, #b8142b 100%);
+  color: #ffffff;
+  border: 1px solid #9e0f23;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.brass-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #ea4256 0%, #c81a32 100%);
+}
