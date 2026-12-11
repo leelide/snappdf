@@ -18,7 +18,6 @@ import {
   Hand,
   Hash,
   Highlighter,
-  Home,
   Image as ImageIcon,
   Layers,
   LayoutGrid,
@@ -245,7 +244,9 @@ const BG_TINTS = [
 const STAMP_LABELS = ['已核准 APPROVED', '機密 CONFIDENTIAL', '草稿 DRAFT', '需修訂 REVISED'];
 
 export function App() {
-  const [topView, setTopView] = useState<TopView>('document');
+  const [topView, setTopView] = useState<TopView>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 1024 ? 'tools' : 'document'
+  );
   const [openMenu, setOpenMenu] = useState<OpenMenuId>(null);
   const [recentFiles, setRecentFiles] = useState<File[]>([]);
   const [showPropertiesModal, setShowPropertiesModal] = useState(false);
@@ -1978,8 +1979,14 @@ export function App() {
                         onClick={() => {
                           setActiveTool(item.id);
                           setTopView('document');
+                          const isCanvasTool =
+                            item.id === 'annotate' ||
+                            item.id === 'measure' ||
+                            item.id === 'sign' ||
+                            item.id === 'redact' ||
+                            item.id === 'compare';
                           setMobilePane(
-                            item.id === 'img-to-pdf' ? 'inspector' : 'canvas'
+                            isCanvasTool && activeFile ? 'canvas' : 'inspector'
                           );
                         }}
                         className={`text-left rounded-sm border p-4 transition-all flex items-start gap-3.5 cursor-pointer ${
@@ -2823,6 +2830,45 @@ export function App() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-5">
+              {/* Mobile Inline PDF Picker / Active File Card (< lg) */}
+              {activeTool !== 'img-to-pdf' && (
+                <div className="lg:hidden">
+                  {!activeFile ? (
+                    <button
+                      type="button"
+                      onClick={() => openPdfInputRef.current?.click()}
+                      className="w-full rounded-md border-2 border-dashed border-[#C81432]/50 bg-[#FDF2F4] py-4 px-4 flex flex-col items-center justify-center gap-1.5 text-center cursor-pointer"
+                    >
+                      <FolderOpen className="h-6 w-6 text-[#C81432]" />
+                      <span className="text-sm font-semibold text-[#111827]">
+                        點擊選擇 PDF 檔案
+                      </span>
+                      <span className="text-[11px] text-[#6B7280]">
+                        檔案完全於手機本機處理，不上傳雲端
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-[#111827]">
+                          {activeFile.name}
+                        </div>
+                        <div className="font-mono text-[10px] text-[#6B7280]">
+                          {formatBytes(activeFile.size)} · {totalSidebarPages} 頁
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setMobilePane('canvas')}
+                        className="shrink-0 rounded-sm border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#374151] cursor-pointer"
+                      >
+                        預覽頁面
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {globalError && (
                 <div className="flex items-start gap-2 border border-rose-500/40 bg-rose-50 p-3 rounded-sm text-xs text-rose-700">
                   <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -4367,42 +4413,25 @@ export function App() {
         </div>
       )}
 
-      {/* 4. Mobile Native Bottom Tab Bar (< lg) */}
+      {/* 4. Mobile Native Bottom Tab Bar (< lg) — Simplified 3 Tabs */}
       <nav
         aria-label="手機版導覽列"
-        className="lg:hidden shrink-0 bg-white border-t border-[#E5E7EB] grid grid-cols-5 pb-[env(safe-area-inset-bottom)]"
+        className="lg:hidden shrink-0 bg-white border-t border-[#E5E7EB] grid grid-cols-3 pb-[env(safe-area-inset-bottom)]"
       >
         {(
           [
             {
-              id: 'home',
-              label: '首頁',
-              icon: Home,
-              active: topView === 'home',
-              onClick: () => setTopView('home'),
-            },
-            {
               id: 'tools',
               label: '工具',
               icon: LayoutGrid,
-              active: topView === 'tools',
+              active: topView === 'tools' || topView === 'home',
               onClick: () => setTopView('tools'),
             },
             {
-              id: 'pages',
-              label: totalSidebarPages > 0 ? `頁面(${totalSidebarPages})` : '頁面',
-              icon: Layers,
-              active: topView === 'document' && mobilePane === 'pages',
-              onClick: () => {
-                setTopView('document');
-                setMobilePane('pages');
-              },
-            },
-            {
               id: 'canvas',
-              label: '預覽',
+              label: totalSidebarPages > 0 ? `預覽 (${totalSidebarPages})` : '預覽',
               icon: Eye,
-              active: topView === 'document' && mobilePane === 'canvas',
+              active: topView === 'document' && mobilePane !== 'inspector',
               onClick: () => {
                 setTopView('document');
                 setMobilePane('canvas');
@@ -4410,7 +4439,7 @@ export function App() {
             },
             {
               id: 'inspector',
-              label: '設定',
+              label: '操作',
               icon: SlidersHorizontal,
               active: topView === 'document' && mobilePane === 'inspector',
               onClick: () => {
