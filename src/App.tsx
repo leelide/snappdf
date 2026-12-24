@@ -94,12 +94,16 @@ import {
   type RenderedPdfPageImage,
 } from './lib/pdfConvert';
 import {
-  rerenderPagesWithNativeLayers,
-  streamDocumentForEditor,
+  extractPageDataOnDemand,
+  loadDocumentMetadataAsync,
+  openPdfDocumentFast,
+  renderPageSnapshotDataUrl,
   type LoadedDocumentPage,
   type PdfNativeLayer,
   type PdfOutlineItem,
 } from './lib/pdfViewer';
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
+import type { OptionalContentConfig } from 'pdfjs-dist/types/src/display/optional_content_config';
 import { protectPdfWithPassword, unlockPdfWithPassword } from './lib/pdfProtect';
 import {
   exportRedactedPdf,
@@ -137,6 +141,8 @@ import {
   TranslateInspector,
   type SelectionTranslationState,
 } from './components/TranslateInspector';
+import { VirtualPdfPageCanvas } from './components/VirtualPdfPageCanvas';
+import { VirtualThumbnail } from './components/VirtualThumbnail';
 import {
   canShareFiles,
   formatBytes,
@@ -301,6 +307,10 @@ export function App() {
 
   // Active document state
   const [activeFile, setActiveFile] = useState<File | null>(null);
+  const [activePdfDoc, setActivePdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const activeLoadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
+  const [ocgConfig, setOcgConfig] = useState<OptionalContentConfig | null>(null);
+  const [ocgRevision, setOcgRevision] = useState(0);
   const [docPages, setDocPages] = useState<LoadedDocumentPage[]>([]);
   const [activePageIndex, setActivePageIndex] = useState(0);
   const [isLoadingDoc, setIsLoadingDoc] = useState(false);
@@ -379,7 +389,6 @@ export function App() {
   const [annLayers, setAnnLayers] = useState<PdfLayer[]>([DEFAULT_ANNOTATION_LAYER]);
   const [activeLayerId, setActiveLayerId] = useState<string>(DEFAULT_ANNOTATION_LAYER.id);
   const [nativeLayers, setNativeLayers] = useState<PdfNativeLayer[]>([]);
-  const [isUpdatingNativeLayers, setIsUpdatingNativeLayers] = useState(false);
   const nativeLayerAbortRef = useRef<AbortController | null>(null);
   const [isExportingAnn, setIsExportingAnn] = useState(false);
 
@@ -471,12 +480,7 @@ export function App() {
   const selectionTranslateAbortRef = useRef<AbortController | null>(null);
   const docLoadAbortRef = useRef<AbortController | null>(null);
   const activeFileBytesRef = useRef<Uint8Array | null>(null);
-  const baseOrgSourceIdRef = useRef<string | null>(null);
-  const syncedOrgMaxPageRef = useRef<number>(0);
-  const [streamingProgress, setStreamingProgress] = useState<{
-    loaded: number;
-    total: number;
-  } | null>(null);
+  const [baseOrgSourceId, setBaseOrgSourceId] = useState<string | null>(null);
 
   const refreshQuotaStatus = useCallback((settingsOverride?: TranslationSettings) => {
     setQuotaStatus(getQuotaStatus(settingsOverride ?? translateSettings));
@@ -516,13 +520,21 @@ export function App() {
     translateAbortRef.current?.abort();
     selectionTranslateAbortRef.current?.abort();
     docLoadAbortRef.current?.abort();
+    nativeLayerAbortRef.current?.abort();
     const docController = new AbortController();
     docLoadAbortRef.current = docController;
     activeFileBytesRef.current = null;
-    baseOrgSourceIdRef.current = null;
-    syncedOrgMaxPageRef.current = 0;
+    setBaseOrgSourceId(null);
+
+    if (activeLoadingTaskRef.current) {
+      void activeLoadingTaskRef.current.destroy();
+      activeLoadingTaskRef.current = null;
+    }
 
     setActiveFile(file);
+    setActivePdfDoc(null);
+    setOcgConfig(null);
+    setOcgRevision(0);
     setRecentFiles((prev) => [
       file,
       ...prev.filter((f) => f.name !== file.name || f.size !== file.size),
@@ -536,15 +548,11 @@ export function App() {
     setAnnotations([]);
     setSelectedAnnotationId(null);
     setNativeLayers([]);
-    nativeLayerAbortRef.current?.abort();
     setMeasurements([]);
     setDraftMeasurePoints([]);
     setCompareResults([]);
     setPlacedSignatures([]);
     setRedactions([]);
-    setSelectedAnnotationId(null);
-    setNativeLayers([]);
-    nativeLayerAbortRef.current?.abort();
     setOcrResults([]);
     setTranslations({});
     setTranslateApiError(null);
@@ -553,116 +561,135 @@ export function App() {
     setTranslateBatchProgress(null);
     setDocOutline([]);
     setActivePageIndex(0);
-    setStreamingProgress(null);
     setIsLoadingDoc(true);
-    setDocLoadProgress('正在開啟第 1 頁...');
+    setDocLoadProgress('正在開啟文件...');
 
     try {
-      await streamDocumentForEditor(
-        file,
-        {
-          onInitialReady: ({ pages, outline, nativeLayers: ocgLayers, totalPages, rawBytes }) => {
-            if (docController.signal.aborted) return;
-            activeFileBytesRef.current = rawBytes;
-            setDocPages(pages);
-            setDocOutline(outline);
-            setNativeLayers(ocgLayers);
-            setIsLoadingDoc(false);
-            setDocLoadProgress('');
-            if (totalPages > pages.length) {
-              setStreamingProgress({ loaded: pages.length, total: totalPages });
-            } else {
-              setStreamingProgress(null);
-            }
-          },
-          onBatchReady: (batch, loadedCount, totalPages) => {
-            if (docController.signal.aborted) return;
-            setDocPages((prev) => [...prev, ...batch]);
-            setStreamingProgress({ loaded: loadedCount, total: totalPages });
-          },
-          onComplete: () => {
-            if (docController.signal.aborted) return;
-            setStreamingProgress(null);
-          },
-        },
-        docController.signal
-      );
+      const session = await openPdfDocumentFast(file);
+      if (docController.signal.aborted) {
+        void session.loadingTask.destroy();
+        return;
+      }
+
+      activeLoadingTaskRef.current = session.loadingTask;
+      activeFileBytesRef.current = session.rawBytes;
+      setActivePdfDoc(session.pdfDoc);
+      setDocPages(session.pages);
+      setIsLoadingDoc(false);
+      setDocLoadProgress('');
+
+      // Load bookmarks & CAD/OCG layers asynchronously so Page 1 appears immediately
+      void loadDocumentMetadataAsync(session.pdfDoc)
+        .then((meta) => {
+          if (docController.signal.aborted) return;
+          setDocOutline(meta.outline);
+          setNativeLayers(meta.nativeLayers);
+          setOcgConfig(meta.ocgConfig);
+        })
+        .catch(() => {
+          // Ignore non-critical metadata failures
+        });
     } catch (err) {
       if (!docController.signal.aborted) {
         setGlobalError(err instanceof Error ? err.message : '無法開啟此 PDF 檔案');
       }
-    } finally {
-      if (!docController.signal.aborted) {
-        setIsLoadingDoc(false);
-        setDocLoadProgress('');
-        setStreamingProgress(null);
-      }
+      setIsLoadingDoc(false);
+      setDocLoadProgress('');
     }
   }, []);
 
-  // Lazily populate Organize mode from already-rendered docPages without re-parsing the PDF
+  // Lazily populate Organize mode from already-opened docPages without re-parsing the PDF
   useEffect(() => {
     if (activeTool !== 'organize' || !activeFile) return;
     const rawBytes = activeFileBytesRef.current;
-    if (!rawBytes || docPages.length === 0) return;
+    if (!rawBytes || docPages.length === 0 || orgPages.length > 0) return;
 
     let cancelled = false;
     void Promise.resolve().then(() => {
       if (cancelled) return;
-      if (orgPages.length === 0) {
-        const sourceId = baseOrgSourceIdRef.current ?? crypto.randomUUID();
-        baseOrgSourceIdRef.current = sourceId;
-        syncedOrgMaxPageRef.current = docPages[docPages.length - 1]?.pageNumber ?? 0;
-        const sourceMap = new Map<string, SourcePdfEntry>();
-        sourceMap.set(sourceId, { id: sourceId, name: activeFile.name, bytes: rawBytes });
-        setOrgSources(sourceMap);
-        setOrgPages(
-          docPages.map((p) => ({
-            id: crypto.randomUUID(),
-            sourceFileId: sourceId,
-            sourceFileName: activeFile.name,
-            sourcePageIndex: p.pageNumber - 1,
-            rotation: 0,
-            selected: true,
-            thumbnailUrl: p.thumbnailUrl,
-          }))
-        );
-      } else if (
-        baseOrgSourceIdRef.current &&
-        orgSources.size === 1 &&
-        docPages.length > syncedOrgMaxPageRef.current
-      ) {
-        const baseId = baseOrgSourceIdRef.current;
-        const extra = docPages
-          .filter((p) => p.pageNumber > syncedOrgMaxPageRef.current)
-          .map((p) => ({
-            id: crypto.randomUUID(),
-            sourceFileId: baseId,
-            sourceFileName: activeFile.name,
-            sourcePageIndex: p.pageNumber - 1,
-            rotation: 0,
-            selected: true,
-            thumbnailUrl: p.thumbnailUrl,
-          }));
-        syncedOrgMaxPageRef.current = docPages[docPages.length - 1]?.pageNumber ?? syncedOrgMaxPageRef.current;
-        if (extra.length > 0) {
-          setOrgPages((prev) => [...prev, ...extra]);
-        }
-      }
+      const sourceId = baseOrgSourceId ?? crypto.randomUUID();
+      setBaseOrgSourceId(sourceId);
+      const sourceMap = new Map<string, SourcePdfEntry>();
+      sourceMap.set(sourceId, { id: sourceId, name: activeFile.name, bytes: rawBytes });
+      setOrgSources(sourceMap);
+      setOrgPages(
+        docPages.map((p) => ({
+          id: crypto.randomUUID(),
+          sourceFileId: sourceId,
+          sourceFileName: activeFile.name,
+          sourcePageIndex: p.pageNumber - 1,
+          rotation: 0,
+          selected: true,
+          thumbnailUrl: p.thumbnailUrl,
+        }))
+      );
     });
 
     return () => {
       cancelled = true;
     };
-  }, [activeTool, activeFile, docPages, orgPages, orgSources.size]);
+  }, [activeTool, activeFile, docPages, orgPages.length, baseOrgSourceId]);
+
+  const handlePageDataReady = useCallback(
+    (
+      pageNumber: number,
+      data: {
+        width: number;
+        height: number;
+        text: string;
+        paragraphs: string[];
+        textContent: LoadedDocumentPage['textContent'];
+        baseViewport: LoadedDocumentPage['baseViewport'];
+      }
+    ) => {
+      setDocPages((prev) =>
+        prev.map((p) =>
+          p.pageNumber === pageNumber
+            ? {
+                ...p,
+                width: data.width,
+                height: data.height,
+                text: data.text,
+                paragraphs: data.paragraphs,
+                textContent: data.textContent,
+                baseViewport: data.baseViewport,
+                textLoaded: true,
+              }
+            : p
+        )
+      );
+    },
+    []
+  );
+
+  const handleThumbnailReady = useCallback((pageNumber: number, url: string) => {
+    setDocPages((prev) =>
+      prev.map((p) => (p.pageNumber === pageNumber ? { ...p, thumbnailUrl: url } : p))
+    );
+    setOrgPages((prev) =>
+      prev.map((o) =>
+        o.sourceFileId === baseOrgSourceId &&
+        o.sourcePageIndex === pageNumber - 1 &&
+        !o.thumbnailUrl
+          ? { ...o, thumbnailUrl: url }
+          : o
+      )
+    );
+  }, [baseOrgSourceId]);
 
   const closeActiveFile = useCallback(() => {
     docLoadAbortRef.current?.abort();
+    nativeLayerAbortRef.current?.abort();
+    if (activeLoadingTaskRef.current) {
+      void activeLoadingTaskRef.current.destroy();
+      activeLoadingTaskRef.current = null;
+    }
     activeFileBytesRef.current = null;
-    baseOrgSourceIdRef.current = null;
-    syncedOrgMaxPageRef.current = 0;
-    setStreamingProgress(null);
+    setBaseOrgSourceId(null);
     setActiveFile(null);
+    setActivePdfDoc(null);
+    setOcgConfig(null);
+    setOcgRevision(0);
     setDocPages([]);
     setOrgPages([]);
     setOrgSources(new Map());
@@ -1006,54 +1033,37 @@ export function App() {
   }, []);
 
   const applyNativeLayersVisibility = useCallback(
-    async (nextLayers: PdfNativeLayer[]) => {
-      const bytes = activeFileBytesRef.current;
-      if (!bytes) return;
+    (nextLayers: PdfNativeLayer[]) => {
       setNativeLayers(nextLayers);
-
-      nativeLayerAbortRef.current?.abort();
-      const controller = new AbortController();
-      nativeLayerAbortRef.current = controller;
-      setIsUpdatingNativeLayers(true);
-
-      try {
-        await rerenderPagesWithNativeLayers(
-          bytes,
-          nextLayers,
-          (pageNum, previewUrl, thumbnailUrl) => {
-            setDocPages((prev) =>
-              prev.map((p) =>
-                p.pageNumber === pageNum ? { ...p, previewUrl, thumbnailUrl } : p
-              )
-            );
-          },
-          controller.signal
-        );
-      } catch {
-        // Ignore cancelled OCG re-render
-      } finally {
-        if (!controller.signal.aborted) {
-          setIsUpdatingNativeLayers(false);
+      if (ocgConfig) {
+        for (const l of nextLayers) {
+          try {
+            ocgConfig.setVisibility(l.id, l.visible);
+          } catch {
+            // Ignore unknown group
+          }
         }
       }
+      setDocPages((prev) => prev.map((p) => ({ ...p, thumbnailUrl: '' })));
+      setOcgRevision((r) => r + 1);
     },
-    []
+    [ocgConfig]
   );
 
   const handleToggleNativeLayer = useCallback(
-    async (layerId: string) => {
+    (layerId: string) => {
       const nextLayers = nativeLayers.map((l) =>
         l.id === layerId ? { ...l, visible: !l.visible } : l
       );
-      await applyNativeLayersVisibility(nextLayers);
+      applyNativeLayersVisibility(nextLayers);
     },
     [nativeLayers, applyNativeLayersVisibility]
   );
 
   const handleSetAllNativeLayersVisible = useCallback(
-    async (visible: boolean) => {
+    (visible: boolean) => {
       const nextLayers = nativeLayers.map((l) => ({ ...l, visible }));
-      await applyNativeLayersVisibility(nextLayers);
+      applyNativeLayersVisibility(nextLayers);
     },
     [nativeLayers, applyNativeLayersVisibility]
   );
@@ -1235,22 +1245,35 @@ export function App() {
     }
   };
 
-  const getExportableTextPages = () => {
+  const getExportableTextPages = async () => {
     if (ocrResults.length > 0) return ocrResults;
-    return docPages.map((p) => ({ pageNumber: p.pageNumber, text: p.text }));
+    if (!activePdfDoc) {
+      return docPages.map((p) => ({ pageNumber: p.pageNumber, text: p.text }));
+    }
+    const collected: Array<{ pageNumber: number; text: string }> = [];
+    for (const p of docPages) {
+      if (p.textLoaded) {
+        collected.push({ pageNumber: p.pageNumber, text: p.text });
+      } else {
+        const data = await extractPageDataOnDemand(activePdfDoc, p.pageNumber);
+        handlePageDataReady(p.pageNumber, data);
+        collected.push({ pageNumber: p.pageNumber, text: data.text });
+      }
+    }
+    return collected;
   };
 
   const handleExportDocx = async () => {
     if (!activeFile) return;
-    const pages = getExportableTextPages();
+    const pages = await getExportableTextPages();
     const blob = await exportPagesTextToDocx(pages);
     const base = activeFile.name.replace(/\.pdf$/i, '');
     triggerDownload(blob, `${base}.docx`);
   };
 
-  const handleExportTxt = () => {
+  const handleExportTxt = async () => {
     if (!activeFile) return;
-    const pages = getExportableTextPages();
+    const pages = await getExportableTextPages();
     const content = pages
       .map((p) => `=== 第 ${p.pageNumber} 頁 ===\n${p.text}`)
       .join('\n\n');
@@ -1422,6 +1445,55 @@ export function App() {
     refreshQuotaStatus,
   ]);
 
+  // Lazily extract text across pages only when user enters a Ctrl+F search query
+  useEffect(() => {
+    if (!isSearchOpen || !searchQuery.trim() || !activePdfDoc) return;
+    let cancelled = false;
+
+    const indexMissingText = async () => {
+      for (const p of docPages) {
+        if (cancelled) return;
+        if (p.textLoaded) continue;
+        try {
+          const data = await extractPageDataOnDemand(activePdfDoc, p.pageNumber);
+          if (!cancelled) {
+            handlePageDataReady(p.pageNumber, data);
+          }
+        } catch {
+          // Ignore extraction error on page
+        }
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    };
+
+    void indexMissingText();
+    return () => {
+      cancelled = true;
+    };
+  }, [isSearchOpen, searchQuery, activePdfDoc, docPages, handlePageDataReady]);
+
+  // Lazily extract active page paragraphs when user opens Translate tool
+  useEffect(() => {
+    if (activeTool !== 'translate' || !activePdfDoc) return;
+    const page = docPages[activePageIndex];
+    if (!page || page.textLoaded) return;
+    let cancelled = false;
+
+    void extractPageDataOnDemand(activePdfDoc, page.pageNumber)
+      .then((data) => {
+        if (!cancelled) {
+          handlePageDataReady(page.pageNumber, data);
+        }
+      })
+      .catch(() => {
+        // Ignore
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTool, activePdfDoc, activePageIndex, docPages, handlePageDataReady]);
+
   const handleTranslateDocument = useCallback(async () => {
     if (docPages.length === 0) return;
     translateAbortRef.current?.abort();
@@ -1429,7 +1501,28 @@ export function App() {
     translateAbortRef.current = controller;
     setTranslateApiError(null);
 
-    const perPage = docPages.map((_, i) => getPageSourceParagraphs(i).paragraphs);
+    const perPage: string[][] = [];
+    for (let i = 0; i < docPages.length; i++) {
+      if (controller.signal.aborted) return;
+      const p = docPages[i];
+      if (!p.textLoaded && activePdfDoc) {
+        const data = await extractPageDataOnDemand(activePdfDoc, p.pageNumber);
+        handlePageDataReady(p.pageNumber, data);
+        if (data.paragraphs.length > 0) {
+          perPage.push(data.paragraphs);
+        } else {
+          const ocrMatch = ocrResults.find((r) => r.pageNumber === p.pageNumber);
+          perPage.push(
+            ocrMatch?.text.trim()
+              ? ocrMatch.text.split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean)
+              : []
+          );
+        }
+      } else {
+        perPage.push(getPageSourceParagraphs(i).paragraphs);
+      }
+    }
+
     const totalParas = perPage.reduce((sum, arr) => sum + arr.length, 0);
     if (totalParas === 0) {
       setTranslateApiError('目前文件沒有可翻譯的文字段落。');
@@ -1480,6 +1573,9 @@ export function App() {
     }
   }, [
     docPages,
+    activePdfDoc,
+    ocrResults,
+    handlePageDataReady,
     getPageSourceParagraphs,
     makeTranslationKey,
     sourceLang,
@@ -1982,14 +2078,20 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    disabled={!docPages[activePageIndex]}
+                    disabled={!activePdfDoc || !docPages[activePageIndex]}
                     onClick={() => {
                       const page = docPages[activePageIndex];
-                      if (page) {
-                        const a = document.createElement('a');
-                        a.href = page.previewUrl;
-                        a.download = `snapshot_page_${page.pageNumber}.jpg`;
-                        a.click();
+                      if (page && activePdfDoc) {
+                        void renderPageSnapshotDataUrl(
+                          activePdfDoc,
+                          page.pageNumber,
+                          ocgConfig
+                        ).then((url) => {
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `snapshot_page_${page.pageNumber}.png`;
+                          a.click();
+                        });
                       }
                       setOpenMenu(null);
                     }}
@@ -2722,7 +2824,7 @@ export function App() {
                   annotations={annotations}
                   selectedAnnotationId={selectedAnnotationId}
                   nativeLayers={nativeLayers}
-                  isUpdatingNativeLayers={isUpdatingNativeLayers}
+                  isUpdatingNativeLayers={false}
                   onSelectActiveLayer={setActiveLayerId}
                   onAddLayer={(name) => {
                     const id = crypto.randomUUID();
@@ -2850,12 +2952,24 @@ export function App() {
                       </button>
                     </div>
                     <div className="aspect-[3/4] bg-[#E5E7EB] flex items-center justify-center overflow-hidden p-1">
-                      <img
-                        src={p.thumbnailUrl}
-                        alt={`Page ${idx + 1}`}
-                        className="max-h-full max-w-full object-contain transition-transform"
+                      <div
+                        className="w-full h-full flex items-center justify-center transition-transform"
                         style={{ transform: `rotate(${p.rotation}deg)` }}
-                      />
+                      >
+                        <VirtualThumbnail
+                          pdfDoc={
+                            p.sourceFileId === baseOrgSourceId
+                              ? activePdfDoc
+                              : null
+                          }
+                          pageNumber={p.sourcePageIndex + 1}
+                          cachedUrl={p.thumbnailUrl}
+                          ocgConfig={ocgConfig}
+                          ocgRevision={ocgRevision}
+                          alt={`Page ${idx + 1}`}
+                          onThumbnailReady={handleThumbnailReady}
+                        />
+                      </div>
                     </div>
                   </div>
                 ))
@@ -2872,10 +2986,14 @@ export function App() {
                     }`}
                   >
                     <div className="aspect-[3/4] bg-[#E5E7EB] flex items-center justify-center overflow-hidden p-1">
-                      <img
-                        src={p.thumbnailUrl}
+                      <VirtualThumbnail
+                        pdfDoc={activePdfDoc}
+                        pageNumber={p.pageNumber}
+                        cachedUrl={p.thumbnailUrl}
+                        ocgConfig={ocgConfig}
+                        ocgRevision={ocgRevision}
                         alt={`Page ${p.pageNumber}`}
-                        className="max-h-full max-w-full object-contain"
+                        onThumbnailReady={handleThumbnailReady}
                       />
                     </div>
                     <div className="mt-1.5 font-mono text-[10px] text-[#6B7280]">
@@ -3202,14 +3320,20 @@ export function App() {
                       />
                     )}
 
-                    <img
-                      src={page.previewUrl}
-                      alt={`Page ${page.pageNumber}`}
-                      loading="lazy"
-                      decoding="async"
-                      className="w-full h-auto block transition-transform duration-300"
-                      style={{ transform: `rotate(${viewRotation}deg)` }}
-                    />
+                    {activePdfDoc && (
+                      <VirtualPdfPageCanvas
+                        pdfDoc={activePdfDoc}
+                        pageNumber={page.pageNumber}
+                        baseWidthPt={page.width}
+                        baseHeightPt={page.height}
+                        zoom={zoom}
+                        rotation={viewRotation}
+                        ocgConfig={ocgConfig}
+                        ocgRevision={ocgRevision}
+                        textLoaded={Boolean(page.textLoaded)}
+                        onPageDataReady={handlePageDataReady}
+                      />
+                    )}
 
                     {/* Selectable PDF TextLayer for direct highlight-to-translate */}
                     {canvasToolMode === 'select' &&
@@ -3397,12 +3521,25 @@ export function App() {
                   <div className="absolute top-3 left-3 z-10 bg-[#F8F9FA]/85 text-[#A80F28] font-mono text-[10px] px-2 py-0.5 rounded-xs">
                     第 {idx + 1} 頁 · {page.sourceFileName}
                   </div>
-                  <img
-                    src={page.thumbnailUrl}
-                    alt={`Page ${idx + 1}`}
-                    className="w-full h-auto block transition-transform duration-300"
+                  <div
+                    className="w-full transition-transform duration-300"
                     style={{ transform: `rotate(${page.rotation}deg)` }}
-                  />
+                  >
+                    <VirtualThumbnail
+                      pdfDoc={
+                        page.sourceFileId === baseOrgSourceId
+                          ? activePdfDoc
+                          : null
+                      }
+                      pageNumber={page.sourcePageIndex + 1}
+                      cachedUrl={page.thumbnailUrl}
+                      ocgConfig={ocgConfig}
+                      ocgRevision={ocgRevision}
+                      alt={`Page ${idx + 1}`}
+                      className="w-full h-auto block"
+                      onThumbnailReady={handleThumbnailReady}
+                    />
+                  </div>
                 </div>
               ))}
             </div>
@@ -5441,7 +5578,7 @@ export function App() {
                     <button
                       type="button"
                       disabled={!activeFile}
-                      onClick={handleExportTxt}
+                      onClick={() => void handleExportTxt()}
                       className="rounded-sm border border-[#CBD5E1] bg-[#F1F5F9] py-2 text-xs text-[#1F2937] disabled:opacity-35 cursor-pointer"
                     >
                       匯出純文字 (.txt)
@@ -5706,11 +5843,6 @@ export function App() {
               ? `第 ${activePageIndex + 1} / ${totalSidebarPages} 頁`
               : '就緒 · 未開啟文件'}
           </span>
-          {streamingProgress && (
-            <span className="text-[#C81432]">
-              背景補齊頁數 {streamingProgress.loaded}/{streamingProgress.total}
-            </span>
-          )}
           <span className="hidden sm:inline text-[#CBD5E1]">|</span>
           <span className="hidden sm:inline text-[#C81432]">100% 本機離線處理</span>
         </div>

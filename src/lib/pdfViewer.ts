@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import type { PageViewport } from 'pdfjs-dist';
+import type { PDFDocumentLoadingTask, PDFDocumentProxy, PageViewport } from 'pdfjs-dist';
 import type { TextContent } from 'pdfjs-dist/types/src/display/api';
+import type { OptionalContentConfig } from 'pdfjs-dist/types/src/display/optional_content_config';
 import { extractParagraphsFromTextContent } from './pdfTranslate';
 
 export interface LoadedDocumentPage {
@@ -13,6 +14,7 @@ export interface LoadedDocumentPage {
   paragraphs: string[];
   textContent: TextContent | null;
   baseViewport: PageViewport;
+  textLoaded?: boolean;
 }
 
 export interface PdfOutlineItem {
@@ -21,9 +23,22 @@ export interface PdfOutlineItem {
   level: number;
 }
 
+export interface PdfNativeLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+}
+
+export interface OpenedPdfSession {
+  pdfDoc: PDFDocumentProxy;
+  loadingTask: PDFDocumentLoadingTask;
+  rawBytes: Uint8Array;
+  pages: LoadedDocumentPage[];
+}
+
 async function resolveOutlineItems(
-  pdf: pdfjsLib.PDFDocumentProxy,
-  items: Awaited<ReturnType<pdfjsLib.PDFDocumentProxy['getOutline']>>,
+  pdf: PDFDocumentProxy,
+  items: Awaited<ReturnType<PDFDocumentProxy['getOutline']>>,
   level = 0
 ): Promise<PdfOutlineItem[]> {
   if (!items || items.length === 0) return [];
@@ -63,15 +78,109 @@ async function resolveOutlineItems(
   return result;
 }
 
-async function renderSingleEditorPage(
-  pdf: pdfjsLib.PDFDocumentProxy,
-  pageNumber: number
-): Promise<LoadedDocumentPage> {
-  const page = await pdf.getPage(pageNumber);
+/**
+ * Opens a PDF file near-instantly: only inspects Page 1 dimensions and creates
+ * lightweight virtual page entries for 1..numPages without rendering every page upfront.
+ */
+export async function openPdfDocumentFast(file: File): Promise<OpenedPdfSession> {
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
+  const loadingTask = pdfjsLib.getDocument({ data: rawBytes.slice() });
+  const pdfDoc = await loadingTask.promise;
 
+  const total = pdfDoc.numPages;
+  let defaultWidth = 595;
+  let defaultHeight = 842;
+  let firstViewport: PageViewport;
+
+  if (total > 0) {
+    const firstPage = await pdfDoc.getPage(1);
+    firstViewport = firstPage.getViewport({ scale: 1 });
+    defaultWidth = firstViewport.width;
+    defaultHeight = firstViewport.height;
+    firstPage.cleanup();
+  } else {
+    const emptyPage = await pdfDoc.getPage(1);
+    firstViewport = emptyPage.getViewport({ scale: 1 });
+  }
+
+  const pages: LoadedDocumentPage[] = Array.from({ length: total }, (_, idx) => ({
+    pageNumber: idx + 1,
+    thumbnailUrl: '',
+    previewUrl: '',
+    width: defaultWidth,
+    height: defaultHeight,
+    text: '',
+    paragraphs: [],
+    textContent: null,
+    baseViewport: firstViewport,
+    textLoaded: false,
+  }));
+
+  return {
+    pdfDoc,
+    loadingTask,
+    rawBytes,
+    pages,
+  };
+}
+
+/**
+ * Loads outline bookmarks and native PDF OCG layers asynchronously after Page 1 is visible.
+ */
+export async function loadDocumentMetadataAsync(pdfDoc: PDFDocumentProxy): Promise<{
+  outline: PdfOutlineItem[];
+  nativeLayers: PdfNativeLayer[];
+  ocgConfig: OptionalContentConfig | null;
+}> {
+  let outline: PdfOutlineItem[] = [];
+  try {
+    const rawOutline = await pdfDoc.getOutline();
+    outline = await resolveOutlineItems(pdfDoc, rawOutline);
+  } catch {
+    outline = [];
+  }
+
+  const nativeLayers: PdfNativeLayer[] = [];
+  let ocgConfig: OptionalContentConfig | null = null;
+  try {
+    const cfg = await pdfDoc.getOptionalContentConfig();
+    if (cfg) {
+      ocgConfig = cfg;
+      for (const [id, group] of cfg) {
+        nativeLayers.push({
+          id: String(id),
+          name: (group as { name?: string })?.name || `圖層 ${nativeLayers.length + 1}`,
+          visible: Boolean(cfg.isVisible(group)),
+        });
+      }
+    }
+  } catch {
+    ocgConfig = null;
+  }
+
+  return { outline, nativeLayers, ocgConfig };
+}
+
+/**
+ * Extracts text, paragraphs, TextContent, and exact PageViewport for a single page on demand.
+ */
+export async function extractPageDataOnDemand(
+  pdfDoc: PDFDocumentProxy,
+  pageNumber: number
+): Promise<{
+  width: number;
+  height: number;
+  text: string;
+  paragraphs: string[];
+  textContent: TextContent | null;
+  baseViewport: PageViewport;
+}> {
+  const page = await pdfDoc.getPage(pageNumber);
+  const baseViewport = page.getViewport({ scale: 1 });
   let pageText = '';
   let pageParagraphs: string[] = [];
   let textContent: TextContent | null = null;
+
   try {
     textContent = await page.getTextContent();
     pageParagraphs = extractParagraphsFromTextContent(textContent);
@@ -86,45 +195,9 @@ async function renderSingleEditorPage(
     textContent = null;
   }
 
-  const baseViewport = page.getViewport({ scale: 1 });
-  const previewVp = page.getViewport({ scale: 1.5 });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.floor(previewVp.width));
-  canvas.height = Math.max(1, Math.floor(previewVp.height));
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (ctx) {
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvas, canvasContext: ctx, viewport: previewVp }).promise;
-  }
-  const previewUrl = canvas.toDataURL('image/jpeg', 0.85);
-
-  // Downsample preview canvas directly for thumbnail (avoids a second full PDF.js page.render)
-  const thumbW = Math.max(1, Math.floor(baseViewport.width * 0.3));
-  const thumbH = Math.max(1, Math.floor(baseViewport.height * 0.3));
-  const thumbCanvas = document.createElement('canvas');
-  thumbCanvas.width = thumbW;
-  thumbCanvas.height = thumbH;
-  const thumbCtx = thumbCanvas.getContext('2d', { alpha: false });
-  if (thumbCtx) {
-    thumbCtx.fillStyle = '#ffffff';
-    thumbCtx.fillRect(0, 0, thumbW, thumbH);
-    thumbCtx.drawImage(canvas, 0, 0, thumbW, thumbH);
-  }
-  const thumbnailUrl = thumbCanvas.toDataURL('image/jpeg', 0.7);
-
-  canvas.width = 0;
-  canvas.height = 0;
-  thumbCanvas.width = 0;
-  thumbCanvas.height = 0;
-  page.cleanup();
-
   return {
-    pageNumber,
-    thumbnailUrl,
-    previewUrl,
-    width: previewVp.width / 1.5,
-    height: previewVp.height / 1.5,
+    width: baseViewport.width,
+    height: baseViewport.height,
     text: pageText,
     paragraphs: pageParagraphs,
     textContent,
@@ -132,221 +205,64 @@ async function renderSingleEditorPage(
   };
 }
 
-export interface PdfNativeLayer {
-  id: string;
-  name: string;
-  visible: boolean;
-}
-
-export interface StreamDocumentCallbacks {
-  onInitialReady: (payload: {
-    pages: LoadedDocumentPage[];
-    outline: PdfOutlineItem[];
-    nativeLayers: PdfNativeLayer[];
-    totalPages: number;
-    rawBytes: Uint8Array;
-  }) => void;
-  onBatchReady: (batch: LoadedDocumentPage[], loadedCount: number, totalPages: number) => void;
-  onComplete: () => void;
-}
-
 /**
- * Progressive document loader: renders Page 1 immediately so the editor opens
- * almost instantly (Adobe-like), then streams remaining pages in the background
- * without blocking the main UI thread.
+ * Renders a lightweight thumbnail JPEG DataURL for a single page on demand.
  */
-export async function streamDocumentForEditor(
-  file: File,
-  callbacks: StreamDocumentCallbacks,
-  signal?: AbortSignal
-): Promise<void> {
-  const rawBytes = new Uint8Array(await file.arrayBuffer());
-  if (signal?.aborted) return;
-
-  const loadingTask = pdfjsLib.getDocument({ data: rawBytes.slice() });
-  const pdf = await loadingTask.promise;
-
-  try {
-    if (signal?.aborted) return;
-
-    let outline: PdfOutlineItem[] = [];
-    try {
-      const rawOutline = await pdf.getOutline();
-      outline = await resolveOutlineItems(pdf, rawOutline);
-    } catch {
-      outline = [];
-    }
-
-    const nativeLayers: PdfNativeLayer[] = [];
-    try {
-      const ocgConfig = await pdf.getOptionalContentConfig();
-      if (ocgConfig) {
-        for (const [id, group] of ocgConfig) {
-          nativeLayers.push({
-            id: String(id),
-            name: (group as { name?: string })?.name || `圖層 ${nativeLayers.length + 1}`,
-            visible: Boolean(ocgConfig.isVisible(group)),
-          });
-        }
-      }
-    } catch {
-      // Ignore PDFs without OCG layers
-    }
-
-    if (signal?.aborted) return;
-
-    const total = pdf.numPages;
-    if (total === 0) {
-      callbacks.onInitialReady({
-        pages: [],
-        outline,
-        nativeLayers,
-        totalPages: 0,
-        rawBytes,
-      });
-      callbacks.onComplete();
-      return;
-    }
-
-    // Render Page 1 immediately for instant display
-    const firstPage = await renderSingleEditorPage(pdf, 1);
-    if (signal?.aborted) return;
-
-    callbacks.onInitialReady({
-      pages: [firstPage],
-      outline,
-      nativeLayers,
-      totalPages: total,
-      rawBytes,
-    });
-
-    if (total === 1) {
-      callbacks.onComplete();
-      return;
-    }
-
-    // Stream remaining pages in small batches so UI remains responsive
-    const BATCH_SIZE = 3;
-    let batch: LoadedDocumentPage[] = [];
-
-    for (let i = 2; i <= total; i++) {
-      if (signal?.aborted) return;
-      // Yield to browser paint / user interactions between pages
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      if (signal?.aborted) return;
-
-      const pageData = await renderSingleEditorPage(pdf, i);
-      if (signal?.aborted) return;
-
-      batch.push(pageData);
-      if (batch.length >= BATCH_SIZE || i === total) {
-        callbacks.onBatchReady(batch, i, total);
-        batch = [];
-      }
-    }
-
-    callbacks.onComplete();
-  } finally {
-    await loadingTask.destroy();
+export async function renderPageThumbnailOnDemand(
+  pdfDoc: PDFDocumentProxy,
+  pageNumber: number,
+  ocgConfig?: OptionalContentConfig | null
+): Promise<string> {
+  const page = await pdfDoc.getPage(pageNumber);
+  const thumbVp = page.getViewport({ scale: 0.28 });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.floor(thumbVp.width));
+  canvas.height = Math.max(1, Math.floor(thumbVp.height));
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (ctx) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({
+      canvas,
+      canvasContext: ctx,
+      viewport: thumbVp,
+      optionalContentConfigPromise: ocgConfig ? Promise.resolve(ocgConfig) : undefined,
+    }).promise;
   }
+  const url = canvas.toDataURL('image/jpeg', 0.72);
+  canvas.width = 0;
+  canvas.height = 0;
+  page.cleanup();
+  return url;
 }
 
 /**
- * Compatibility wrapper that collects all pages before resolving.
+ * Renders a crisp high-res PNG/JPEG snapshot of a single page for download.
  */
-export async function renderDocumentForEditor(
-  file: File,
-  onProgress?: (current: number, total: number) => void
-): Promise<{ pages: LoadedDocumentPage[]; outline: PdfOutlineItem[] }> {
-  let collected: LoadedDocumentPage[] = [];
-  let resolvedOutline: PdfOutlineItem[] = [];
-
-  await streamDocumentForEditor(file, {
-    onInitialReady: ({ pages, outline, totalPages }) => {
-      collected = [...pages];
-      resolvedOutline = outline;
-      onProgress?.(pages.length, totalPages);
-    },
-    onBatchReady: (batch, loadedCount, totalPages) => {
-      collected = [...collected, ...batch];
-      onProgress?.(loadedCount, totalPages);
-    },
-    onComplete: () => {},
-  });
-
-  return { pages: collected, outline: resolvedOutline };
-}
-
-/**
- * Re-renders preview and thumbnail images for pages when native PDF OCG layers are toggled.
- */
-export async function rerenderPagesWithNativeLayers(
-  rawBytes: Uint8Array,
-  layerStates: PdfNativeLayer[],
-  onPageUpdated: (pageNumber: number, previewUrl: string, thumbnailUrl: string) => void,
-  signal?: AbortSignal
-): Promise<void> {
-  const loadingTask = pdfjsLib.getDocument({ data: rawBytes.slice() });
-  const pdf = await loadingTask.promise;
-
-  try {
-    const ocgConfig = await pdf.getOptionalContentConfig();
-    if (ocgConfig) {
-      for (const layer of layerStates) {
-        try {
-          ocgConfig.setVisibility(layer.id, layer.visible);
-        } catch {
-          // Ignore unknown group id
-        }
-      }
-    }
-
-    const ocgPromise = ocgConfig ? Promise.resolve(ocgConfig) : undefined;
-    for (let i = 1; i <= pdf.numPages; i++) {
-      if (signal?.aborted) return;
-      const page = await pdf.getPage(i);
-      const baseViewport = page.getViewport({ scale: 1 });
-      const previewVp = page.getViewport({ scale: 1.5 });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.floor(previewVp.width));
-      canvas.height = Math.max(1, Math.floor(previewVp.height));
-      const ctx = canvas.getContext('2d', { alpha: false });
-      if (ctx) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({
-          canvas,
-          canvasContext: ctx,
-          viewport: previewVp,
-          optionalContentConfigPromise: ocgPromise,
-        }).promise;
-      }
-      const previewUrl = canvas.toDataURL('image/jpeg', 0.85);
-
-      const thumbW = Math.max(1, Math.floor(baseViewport.width * 0.3));
-      const thumbH = Math.max(1, Math.floor(baseViewport.height * 0.3));
-      const thumbCanvas = document.createElement('canvas');
-      thumbCanvas.width = thumbW;
-      thumbCanvas.height = thumbH;
-      const thumbCtx = thumbCanvas.getContext('2d', { alpha: false });
-      if (thumbCtx) {
-        thumbCtx.fillStyle = '#ffffff';
-        thumbCtx.fillRect(0, 0, thumbW, thumbH);
-        thumbCtx.drawImage(canvas, 0, 0, thumbW, thumbH);
-      }
-      const thumbnailUrl = thumbCanvas.toDataURL('image/jpeg', 0.7);
-
-      canvas.width = 0;
-      canvas.height = 0;
-      thumbCanvas.width = 0;
-      thumbCanvas.height = 0;
-      page.cleanup();
-
-      if (signal?.aborted) return;
-      onPageUpdated(i, previewUrl, thumbnailUrl);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    }
-  } finally {
-    await loadingTask.destroy();
+export async function renderPageSnapshotDataUrl(
+  pdfDoc: PDFDocumentProxy,
+  pageNumber: number,
+  ocgConfig?: OptionalContentConfig | null
+): Promise<string> {
+  const page = await pdfDoc.getPage(pageNumber);
+  const vp = page.getViewport({ scale: 2.0 });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.floor(vp.width));
+  canvas.height = Math.max(1, Math.floor(vp.height));
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (ctx) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({
+      canvas,
+      canvasContext: ctx,
+      viewport: vp,
+      optionalContentConfigPromise: ocgConfig ? Promise.resolve(ocgConfig) : undefined,
+    }).promise;
   }
+  const url = canvas.toDataURL('image/png');
+  canvas.width = 0;
+  canvas.height = 0;
+  page.cleanup();
+  return url;
 }
