@@ -214,7 +214,7 @@ export async function renderPageThumbnailOnDemand(
   ocgConfig?: OptionalContentConfig | null
 ): Promise<string> {
   const page = await pdfDoc.getPage(pageNumber);
-  const thumbVp = page.getViewport({ scale: 0.28 });
+  const thumbVp = page.getViewport({ scale: 0.4 });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.floor(thumbVp.width));
   canvas.height = Math.max(1, Math.floor(thumbVp.height));
@@ -229,7 +229,7 @@ export async function renderPageThumbnailOnDemand(
       optionalContentConfigPromise: ocgConfig ? Promise.resolve(ocgConfig) : undefined,
     }).promise;
   }
-  const url = canvas.toDataURL('image/jpeg', 0.72);
+  const url = canvas.toDataURL('image/jpeg', 0.8);
   canvas.width = 0;
   canvas.height = 0;
   page.cleanup();

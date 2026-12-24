@@ -42,6 +42,7 @@ export function VirtualPdfPageCanvas({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [isNearViewport, setIsNearViewport] = useState(pageNumber <= 2);
+  const [displayWidth, setDisplayWidth] = useState(0);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -57,6 +58,30 @@ export function VirtualPdfPageCanvas({
   }, []);
 
   useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    let rafId = 0;
+    const updateSize = () => {
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        const w = Math.round(el.clientWidth);
+        if (w > 0) {
+          setDisplayWidth((prev) => (prev !== w ? w : prev));
+        }
+      });
+    };
+
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
@@ -66,6 +91,8 @@ export function VirtualPdfPageCanvas({
       return;
     }
 
+    if (displayWidth <= 0) return;
+
     let cancelled = false;
     let renderTask: RenderTask | null = null;
 
@@ -74,14 +101,23 @@ export function VirtualPdfPageCanvas({
         const page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
 
-        const baseScale = Math.max(0.4, (zoom / 100) * 1.15);
-        const viewport = page.getViewport({ scale: baseScale });
-        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        // Match backing store exactly to CSS container width * integer/high ratio
+        // to avoid fractional bilinear downsampling blur on text & CAD linework.
+        const cssScale = Math.max(0.2, displayWidth / Math.max(1, baseWidthPt));
+        const dpr = window.devicePixelRatio || 1;
+        const intRatio = Math.min(3, Math.max(2, Math.ceil(dpr)));
+        const renderRatio =
+          displayWidth * intRatio > 3600 ? Math.max(1.5, Math.min(2, dpr)) : intRatio;
 
-        canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-        canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+        const viewport = page.getViewport({ scale: cssScale });
+        const targetWidth = Math.max(1, Math.round(displayWidth * renderRatio));
+        const targetHeight = Math.max(1, Math.round(viewport.height * renderRatio));
 
-        const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined;
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+
+        const transform =
+          renderRatio !== 1 ? [renderRatio, 0, 0, renderRatio, 0, 0] : undefined;
 
         renderTask = page.render({
           canvas,
@@ -117,6 +153,8 @@ export function VirtualPdfPageCanvas({
     };
   }, [
     isNearViewport,
+    displayWidth,
+    baseWidthPt,
     pdfDoc,
     pageNumber,
     zoom,

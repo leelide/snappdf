@@ -287,6 +287,7 @@ export function App() {
   const [recentFiles, setRecentFiles] = useState<File[]>([]);
   const [showPropertiesModal, setShowPropertiesModal] = useState(false);
   const [showAboutModal, setShowAboutModal] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [activeTool, setActiveTool] = useState<EditorTool>('compress');
   const [isToolPickerOpen, setIsToolPickerOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<MobilePane>('canvas');
@@ -715,29 +716,120 @@ export function App() {
     setIsSearchOpen(false);
   }, []);
 
+  const jumpToPage = useCallback((index: number) => {
+    setActivePageIndex(index);
+    setMobilePane('canvas');
+    const el = canvasPageRefs.current.get(index);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  const adjustZoomAnchored = useCallback((updater: (prev: number) => number) => {
+    setZoom((prev) => {
+      const next = Math.min(300, Math.max(30, updater(prev)));
+      if (next === prev) return prev;
+      const el = canvasContainerRef.current;
+      if (el && el.scrollHeight > 0) {
+        const ratioY = (el.scrollTop + el.clientHeight / 2) / el.scrollHeight;
+        const ratioX = (el.scrollLeft + el.clientWidth / 2) / Math.max(1, el.scrollWidth);
+        requestAnimationFrame(() => {
+          const c = canvasContainerRef.current;
+          if (!c) return;
+          c.scrollTop = Math.max(0, ratioY * c.scrollHeight - c.clientHeight / 2);
+          c.scrollLeft = Math.max(0, ratioX * c.scrollWidth - c.clientWidth / 2);
+        });
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      if (topView !== 'document') return;
+      e.preventDefault();
+      const step = Math.abs(e.deltaY) < 40 ? 6 : 12;
+      adjustZoomAnchored((z) => (e.deltaY < 0 ? z + step : z - step));
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
+  }, [topView, adjustZoomAnchored]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      const isEditingField =
+        targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
+
       if (e.key === 'Escape') {
         setOpenMenu(null);
         setIsToolPickerOpen(false);
         setShowPropertiesModal(false);
         setShowAboutModal(false);
+        setShowShortcutsModal(false);
         setIsSearchOpen(false);
         setSelectedAnnotationId(null);
         return;
       }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnotationId) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnotationId && !isEditingField) {
+        e.preventDefault();
+        setAnnotations((prev) => prev.filter((a) => a.id !== selectedAnnotationId));
+        setSelectedAnnotationId(null);
+        return;
+      }
+
+      // Single-key reading & navigation shortcuts (when not typing in inputs)
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !isEditingField) {
+        const total = activeTool === 'organize' ? orgPages.length : docPages.length;
+        if ((e.key === 'PageDown' || e.key === 'ArrowRight') && total > 0) {
           e.preventDefault();
-          setAnnotations((prev) => prev.filter((a) => a.id !== selectedAnnotationId));
-          setSelectedAnnotationId(null);
+          jumpToPage(Math.min(total - 1, activePageIndex + 1));
+          return;
+        }
+        if ((e.key === 'PageUp' || e.key === 'ArrowLeft') && total > 0) {
+          e.preventDefault();
+          jumpToPage(Math.max(0, activePageIndex - 1));
+          return;
+        }
+        if (e.key === 'Home' && total > 0) {
+          e.preventDefault();
+          jumpToPage(0);
+          return;
+        }
+        if (e.key === 'End' && total > 0) {
+          e.preventDefault();
+          jumpToPage(total - 1);
+          return;
+        }
+        if (e.key.toLowerCase() === 'h' && topView === 'document') {
+          e.preventDefault();
+          setCanvasToolMode((m) => (m === 'hand' ? 'select' : 'hand'));
+          return;
+        }
+        if (e.key.toLowerCase() === 'v' && activeTool === 'annotate') {
+          e.preventDefault();
+          setAnnSubTool('select');
+          return;
+        }
+        if (e.key === '?' && topView === 'document') {
+          e.preventDefault();
+          setShowShortcutsModal((v) => !v);
           return;
         }
       }
+
       if (!e.ctrlKey && !e.metaKey) return;
       const key = e.key.toLowerCase();
-      if (key === 'f' && activeFile) {
+      if (key === '=' || key === '+' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        adjustZoomAnchored((z) => z + 15);
+      } else if (key === '-' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        adjustZoomAnchored((z) => z - 15);
+      } else if (key === '0' || e.code === 'Numpad0') {
+        e.preventDefault();
+        adjustZoomAnchored(() => 100);
+      } else if (key === 'f' && activeFile) {
         e.preventDefault();
         setTopView('document');
         setIsSearchOpen(true);
@@ -776,7 +868,20 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeFile, closeActiveFile, showLeftPane, showRightPane, orgPages.length, selectedAnnotationId]);
+  }, [
+    activeFile,
+    activePageIndex,
+    activeTool,
+    adjustZoomAnchored,
+    closeActiveFile,
+    docPages.length,
+    jumpToPage,
+    orgPages.length,
+    selectedAnnotationId,
+    showLeftPane,
+    showRightPane,
+    topView,
+  ]);
 
   const runCompressForFile = useCallback(
     async (
@@ -866,13 +971,6 @@ export function App() {
     await installPrompt.prompt();
     const { outcome } = await installPrompt.userChoice;
     if (outcome === 'accepted') setInstallPrompt(null);
-  };
-
-  const jumpToPage = (index: number) => {
-    setActivePageIndex(index);
-    setMobilePane('canvas');
-    const el = canvasPageRefs.current.get(index);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const handleCompress = async () => {
@@ -2187,32 +2285,35 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      setZoom((z) => Math.min(180, z + 15));
+                      adjustZoomAnchored((z) => z + 15);
                       setOpenMenu(null);
                     }}
-                    className="w-full px-3 py-1.5 text-left hover:bg-[#F1F5F9] cursor-pointer"
+                    className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#F1F5F9] cursor-pointer"
                   >
-                    放大畫面 (+15%)
+                    <span>放大畫面 (+15%)</span>
+                    <span className="font-mono text-[10px] text-[#6B7280]">Ctrl++</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setZoom((z) => Math.max(50, z - 15));
+                      adjustZoomAnchored((z) => z - 15);
                       setOpenMenu(null);
                     }}
-                    className="w-full px-3 py-1.5 text-left hover:bg-[#F1F5F9] cursor-pointer"
+                    className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#F1F5F9] cursor-pointer"
                   >
-                    縮小畫面 (-15%)
+                    <span>縮小畫面 (-15%)</span>
+                    <span className="font-mono text-[10px] text-[#6B7280]">Ctrl+-</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setZoom(100);
+                      adjustZoomAnchored(() => 100);
                       setOpenMenu(null);
                     }}
-                    className="w-full px-3 py-1.5 text-left hover:bg-[#F1F5F9] cursor-pointer"
+                    className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#F1F5F9] cursor-pointer"
                   >
-                    實際大小 (100%)
+                    <span>實際大小 (100%)</span>
+                    <span className="font-mono text-[10px] text-[#6B7280]">Ctrl+0</span>
                   </button>
                   <div className="my-1 border-t border-[#E2E8F0]" />
                   <button
@@ -2334,6 +2435,17 @@ export function App() {
               </button>
               {openMenu === 'help' && (
                 <div className="absolute left-0 top-full mt-1 z-40 w-48 bg-white border border-[#CBD5E1] shadow-2xl rounded-xs py-1 text-xs text-[#1F2937]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowShortcutsModal(true);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#F1F5F9] cursor-pointer"
+                  >
+                    <span>快捷鍵一覽</span>
+                    <span className="font-mono text-[10px] text-[#6B7280]">?</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -2485,19 +2597,24 @@ export function App() {
           {/* Zoom Controls */}
           <button
             type="button"
-            title="縮小"
-            onClick={() => setZoom((z) => Math.max(50, z - 15))}
+            title="縮小 (Ctrl+- / Ctrl+滾輪)"
+            onClick={() => adjustZoomAnchored((z) => z - 15)}
             className="p-1.5 rounded-xs text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827] cursor-pointer"
           >
             <ZoomOut className="h-4 w-4" />
           </button>
-          <span className="font-mono text-[11px] w-10 text-center text-[#A80F28]">
-            {zoom}%
-          </span>
           <button
             type="button"
-            title="放大"
-            onClick={() => setZoom((z) => Math.min(180, z + 15))}
+            title="重設為 100% (Ctrl+0)"
+            onClick={() => adjustZoomAnchored(() => 100)}
+            className="font-mono text-[11px] w-11 text-center text-[#A80F28] hover:bg-[#E5E7EB] rounded-xs py-0.5 cursor-pointer"
+          >
+            {zoom}%
+          </button>
+          <button
+            type="button"
+            title="放大 (Ctrl++ / Ctrl+滾輪)"
+            onClick={() => adjustZoomAnchored((z) => z + 15)}
             className="p-1.5 rounded-xs text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827] cursor-pointer"
           >
             <ZoomIn className="h-4 w-4" />
@@ -3580,16 +3697,16 @@ export function App() {
                 {/* Zoom - / + / Dropdown */}
                 <button
                   type="button"
-                  title="縮小"
-                  onClick={() => setZoom((z) => Math.max(50, z - 15))}
+                  title="縮小 (Ctrl+- / Ctrl+滾輪)"
+                  onClick={() => adjustZoomAnchored((z) => z - 15)}
                   className="p-1.5 rounded-xs text-[#C8C3B8] hover:text-white hover:bg-white/5 cursor-pointer"
                 >
                   <ZoomOut className="h-4 w-4" />
                 </button>
                 <button
                   type="button"
-                  title="放大"
-                  onClick={() => setZoom((z) => Math.min(180, z + 15))}
+                  title="放大 (Ctrl++ / Ctrl+滾輪)"
+                  onClick={() => adjustZoomAnchored((z) => z + 15)}
                   className="p-1.5 rounded-xs text-[#C8C3B8] hover:text-white hover:bg-white/5 cursor-pointer"
                 >
                   <ZoomIn className="h-4 w-4" />
@@ -3607,12 +3724,12 @@ export function App() {
 
                   {isZoomMenuOpen && (
                     <div className="absolute bottom-full mb-2 left-0 w-28 bg-[#1B1C20] border border-[#3E4047] rounded-xs shadow-2xl py-1 font-mono text-xs">
-                      {[50, 75, 100, 125, 150].map((val) => (
+                      {[50, 75, 100, 125, 150, 200, 250].map((val) => (
                         <button
                           key={val}
                           type="button"
                           onClick={() => {
-                            setZoom(val);
+                            adjustZoomAnchored(() => val);
                             setIsZoomMenuOpen(false);
                           }}
                           className={`w-full px-3 py-1.5 text-left hover:bg-[#2A2B31] cursor-pointer ${
@@ -3637,7 +3754,7 @@ export function App() {
                     const page = docPages[activePageIndex];
                     if (!el || !page) return;
                     const fit = Math.round(((el.clientWidth - 72) / page.width) * 100);
-                    setZoom(Math.min(180, Math.max(50, fit)));
+                    adjustZoomAnchored(() => fit);
                   }}
                   className="hidden sm:inline-flex px-2 py-1 rounded-xs text-[11px] text-[#C8C3B8] hover:text-white hover:bg-white/5 cursor-pointer"
                 >
@@ -3651,7 +3768,7 @@ export function App() {
                     const page = docPages[activePageIndex];
                     if (!el || !page) return;
                     const fit = Math.round(((el.clientHeight - 72) / page.height) * 100);
-                    setZoom(Math.min(180, Math.max(50, fit)));
+                    adjustZoomAnchored(() => fit);
                   }}
                   className="hidden sm:inline-flex px-2 py-1 rounded-xs text-[11px] text-[#C8C3B8] hover:text-white hover:bg-white/5 cursor-pointer"
                 >
@@ -5746,6 +5863,64 @@ export function App() {
                 className="brass-btn rounded-xs px-4 py-1.5 font-semibold cursor-pointer"
               >
                 確定
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Keyboard Shortcuts Modal (?) */}
+      {showShortcutsModal && (
+        <div
+          onClick={() => setShowShortcutsModal(false)}
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white border border-[#CBD5E1] rounded-sm shadow-2xl p-5 space-y-3.5 text-xs"
+          >
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+              <h3 className="font-semibold text-sm text-[#A80F28]">SnapPDF 快捷鍵一覽</h3>
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="text-[#6B7280] hover:text-[#111827] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              {[
+                ['Ctrl + 滾輪', '放大 / 縮小 PDF（30%–300%）'],
+                ['Ctrl + + / - / 0', '放大 / 縮小 / 重設 100%'],
+                ['PageUp / PageDown 或 ← / →', '切換上一頁 / 下一頁'],
+                ['Home / End', '跳至第一頁 / 最末頁'],
+                ['H', '切換手形平移 / 選取游標'],
+                ['V', '標註模式下切換「選取與編輯移動」'],
+                ['Delete / Backspace', '刪除目前選取的標註物件'],
+                ['Ctrl + F', '搜尋 PDF 內文關鍵字'],
+                ['Ctrl + O / Ctrl + W', '開啟 PDF / 關閉檔案'],
+                ['Ctrl + H / Ctrl + L', '專注閱讀模式 / 全螢幕'],
+                ['Ctrl + Z', '復原最後一筆標註'],
+              ].map(([keys, desc]) => (
+                <div
+                  key={keys}
+                  className="flex items-center justify-between gap-3 py-1 border-b border-[#F1F5F9]"
+                >
+                  <span className="text-[#374151]">{desc}</span>
+                  <kbd className="font-mono text-[10.5px] bg-[#F8FAFC] border border-[#CBD5E1] rounded-xs px-1.5 py-0.5 text-[#A80F28] shrink-0">
+                    {keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setShowShortcutsModal(false)}
+                className="brass-btn rounded-xs px-4 py-1.5 font-semibold cursor-pointer"
+              >
+                關閉
               </button>
             </div>
           </div>
