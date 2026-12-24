@@ -11,7 +11,8 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "electron:start": "npm run build && electron .",
-    "electron:build": "npm run build && electron-builder --win portable"
+    "electron:build": "npm run build && electron-builder --win portable",
+    "update:all": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/update-all.ps1"
   },
   "build": {
     "appId": "com.snappdf.app",
