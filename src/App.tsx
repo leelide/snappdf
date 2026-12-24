@@ -19,6 +19,7 @@ import {
   Hash,
   Highlighter,
   Image as ImageIcon,
+  Languages,
   Layers,
   LayoutGrid,
   Loader2,
@@ -108,8 +109,24 @@ import {
   type OcrLanguage,
   type OcrPageResult,
 } from './lib/pdfOcrAndExport';
+import {
+  clearTranslationCache,
+  exportBilingualToDocx,
+  getQuotaStatus,
+  loadTranslationSettings,
+  saveTranslationSettings,
+  translateText,
+  TranslationQuotaError,
+  type QuotaStatus,
+  type TranslationSettings,
+} from './lib/pdfTranslate';
 import { CanvasOverlay } from './components/CanvasOverlay';
+import { PdfTextLayerOverlay } from './components/PdfTextLayerOverlay';
 import { SignaturePadModal } from './components/SignaturePadModal';
+import {
+  TranslateInspector,
+  type SelectionTranslationState,
+} from './components/TranslateInspector';
 import {
   canShareFiles,
   formatBytes,
@@ -133,6 +150,7 @@ type EditorTool =
   | 'sign'
   | 'redact'
   | 'protect'
+  | 'translate'
   | 'ocr-export'
   | 'img-to-pdf'
   | 'pdf-to-img';
@@ -145,6 +163,7 @@ const TOOL_GROUPS: Array<{
     title: '最佳化與轉檔',
     items: [
       { id: 'compress', label: '壓縮 PDF', desc: '智慧保留文字或極致轉圖縮小體積', icon: Minimize2 },
+      { id: 'translate', label: '翻譯 PDF', desc: '反白即時翻譯與逐頁／整份雙語對照', icon: Languages },
       { id: 'ocr-export', label: 'OCR 與 Word 匯出', desc: '本機掃描辨識並匯出 .docx / .txt', icon: ScanText },
       { id: 'img-to-pdf', label: '圖片轉 PDF', desc: 'JPG / PNG 裝訂成 A4 留白或滿版', icon: FileImage },
       { id: 'pdf-to-img', label: 'PDF 轉圖片', desc: '匯出高解析 JPEG / PNG 圖片', icon: ImageIcon },
@@ -222,6 +241,7 @@ const TOOL_RIBBON: Array<{
   { id: 'annotate', label: '審閱標註', icon: PenTool },
   { id: 'measure', label: '比例尺測量', icon: Ruler },
   { id: 'compare', label: '版本比較', icon: FileDiff },
+  { id: 'translate', label: '翻譯 PDF', icon: Languages },
   { id: 'ocr-export', label: 'OCR 與 Word 匯出', icon: ScanText },
   { id: 'img-to-pdf', label: '圖片轉 PDF', icon: FileImage },
   { id: 'pdf-to-img', label: 'PDF 轉圖片', icon: ImageIcon },
@@ -393,6 +413,47 @@ export function App() {
   const [ocrStatusText, setOcrStatusText] = useState('');
   const [ocrProgressPct, setOcrProgressPct] = useState(0);
 
+  // Translation state
+  const [sourceLang, setSourceLang] = useState<string>('auto');
+  const [targetLang, setTargetLang] = useState<string>('zh-TW');
+  const [autoTranslateSelection, setAutoTranslateSelection] = useState(false);
+  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const [translatingKey, setTranslatingKey] = useState<string | null>(null);
+  const [translateApiError, setTranslateApiError] = useState<string | null>(null);
+  const [selectionTranslateState, setSelectionTranslateState] =
+    useState<SelectionTranslationState | null>(null);
+  const [selectionPopover, setSelectionPopover] = useState<{
+    text: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [translateBatchProgress, setTranslateBatchProgress] = useState<{
+    active: boolean;
+    scope: 'page' | 'document';
+    done: number;
+    total: number;
+    currentPageNum: number;
+  } | null>(null);
+  const [translateSettings, setTranslateSettings] = useState<TranslationSettings>(() =>
+    loadTranslationSettings()
+  );
+  const [quotaStatus, setQuotaStatus] = useState<QuotaStatus>(() =>
+    getQuotaStatus(loadTranslationSettings())
+  );
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const selectionTranslateAbortRef = useRef<AbortController | null>(null);
+
+  const refreshQuotaStatus = useCallback((settingsOverride?: TranslationSettings) => {
+    setQuotaStatus(getQuotaStatus(settingsOverride ?? translateSettings));
+  }, [translateSettings]);
+
+  const handleUpdateTranslateSettings = useCallback((next: TranslationSettings) => {
+    setTranslateSettings(next);
+    saveTranslationSettings(next);
+    setQuotaStatus(getQuotaStatus(next));
+    setTranslateApiError(null);
+  }, []);
+
   // PWA install prompt
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(
     null
@@ -417,6 +478,8 @@ export function App() {
 
   const openPdfDocument = useCallback(async (file: File) => {
     compressAbortRef.current?.abort();
+    translateAbortRef.current?.abort();
+    selectionTranslateAbortRef.current?.abort();
     setActiveFile(file);
     setRecentFiles((prev) => [
       file,
@@ -432,6 +495,11 @@ export function App() {
     setPlacedSignatures([]);
     setRedactions([]);
     setOcrResults([]);
+    setTranslations({});
+    setTranslateApiError(null);
+    setSelectionTranslateState(null);
+    setSelectionPopover(null);
+    setTranslateBatchProgress(null);
     setDocOutline([]);
     setActivePageIndex(0);
     setIsLoadingDoc(true);
@@ -470,7 +538,14 @@ export function App() {
     setCompareResults([]);
     setPlacedSignatures([]);
     setRedactions([]);
+    translateAbortRef.current?.abort();
+    selectionTranslateAbortRef.current?.abort();
     setOcrResults([]);
+    setTranslations({});
+    setTranslateApiError(null);
+    setSelectionTranslateState(null);
+    setSelectionPopover(null);
+    setTranslateBatchProgress(null);
     setDocOutline([]);
     setIsSearchOpen(false);
   }, []);
@@ -973,6 +1048,332 @@ export function App() {
     const base = activeFile.name.replace(/\.pdf$/i, '');
     triggerDownload(blob, `${base}.txt`);
   };
+
+  const getPageSourceParagraphs = useCallback(
+    (pageIndex: number): { paragraphs: string[]; usingOcr: boolean } => {
+      const page = docPages[pageIndex];
+      if (!page) return { paragraphs: [], usingOcr: false };
+      if (page.paragraphs.length > 0) {
+        return { paragraphs: page.paragraphs, usingOcr: false };
+      }
+      const ocrMatch = ocrResults.find((r) => r.pageNumber === page.pageNumber);
+      if (ocrMatch && ocrMatch.text.trim()) {
+        const ocrParas = ocrMatch.text
+          .split(/\n\s*\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        return { paragraphs: ocrParas, usingOcr: true };
+      }
+      return { paragraphs: [], usingOcr: false };
+    },
+    [docPages, ocrResults]
+  );
+
+  const makeTranslationKey = useCallback(
+    (pageNumber: number, idx: number, src: string, tgt: string) =>
+      `${pageNumber}:${idx}:${src}:${tgt}`,
+    []
+  );
+
+  const getParagraphTranslation = useCallback(
+    (pageNumber: number, idx: number) =>
+      translations[makeTranslationKey(pageNumber, idx, sourceLang, targetLang)],
+    [translations, makeTranslationKey, sourceLang, targetLang]
+  );
+
+  const handleSelectTranslate = useCallback(
+    async (text: string) => {
+      selectionTranslateAbortRef.current?.abort();
+      const controller = new AbortController();
+      selectionTranslateAbortRef.current = controller;
+
+      setTopView('document');
+      setActiveTool('translate');
+      setShowRightPane(true);
+      setMobilePane('inspector');
+      setSelectionPopover(null);
+      setSelectionTranslateState({
+        sourceText: text,
+        translatedText: '',
+        loading: true,
+        error: null,
+      });
+
+      try {
+        const translated = await translateText(text, sourceLang, targetLang, {
+          signal: controller.signal,
+          settings: translateSettings,
+          onQuotaChange: () => refreshQuotaStatus(),
+        });
+        refreshQuotaStatus();
+        setSelectionTranslateState({
+          sourceText: text,
+          translatedText: translated,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        refreshQuotaStatus();
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setSelectionTranslateState({
+          sourceText: text,
+          translatedText: '',
+          loading: false,
+          error: err instanceof Error ? err.message : '選取文字翻譯失敗',
+        });
+      }
+    },
+    [sourceLang, targetLang, translateSettings, refreshQuotaStatus]
+  );
+
+  const handleTranslateParagraph = useCallback(
+    async (pageNumber: number, idx: number, text: string) => {
+      const key = `${pageNumber}:${idx}`;
+      setTranslatingKey(key);
+      setTranslateApiError(null);
+
+      try {
+        const translated = await translateText(text, sourceLang, targetLang, {
+          settings: translateSettings,
+          onQuotaChange: () => refreshQuotaStatus(),
+        });
+        refreshQuotaStatus();
+        const storeKey = makeTranslationKey(pageNumber, idx, sourceLang, targetLang);
+        setTranslations((prev) => ({ ...prev, [storeKey]: translated }));
+      } catch (err) {
+        refreshQuotaStatus();
+        setTranslateApiError(err instanceof Error ? err.message : '段落翻譯失敗');
+      } finally {
+        setTranslatingKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [sourceLang, targetLang, makeTranslationKey, translateSettings, refreshQuotaStatus]
+  );
+
+  const handleTranslatePage = useCallback(async () => {
+    const page = docPages[activePageIndex];
+    if (!page) return;
+    const { paragraphs } = getPageSourceParagraphs(activePageIndex);
+    if (paragraphs.length === 0) return;
+
+    translateAbortRef.current?.abort();
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    setTranslateApiError(null);
+    setTranslateBatchProgress({
+      active: true,
+      scope: 'page',
+      done: 0,
+      total: paragraphs.length,
+      currentPageNum: page.pageNumber,
+    });
+
+    try {
+      for (let idx = 0; idx < paragraphs.length; idx++) {
+        if (controller.signal.aborted) break;
+        const storeKey = makeTranslationKey(page.pageNumber, idx, sourceLang, targetLang);
+        if (!translations[storeKey]) {
+          const translated = await translateText(paragraphs[idx], sourceLang, targetLang, {
+            signal: controller.signal,
+            settings: translateSettings,
+            onQuotaChange: () => refreshQuotaStatus(),
+          });
+          setTranslations((prev) => ({ ...prev, [storeKey]: translated }));
+        }
+        setTranslateBatchProgress({
+          active: true,
+          scope: 'page',
+          done: idx + 1,
+          total: paragraphs.length,
+          currentPageNum: page.pageNumber,
+        });
+      }
+      refreshQuotaStatus();
+    } catch (err) {
+      refreshQuotaStatus();
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setTranslateApiError(
+        err instanceof TranslationQuotaError || err instanceof Error
+          ? err.message
+          : '整頁翻譯中斷'
+      );
+    } finally {
+      setTranslateBatchProgress(null);
+    }
+  }, [
+    docPages,
+    activePageIndex,
+    getPageSourceParagraphs,
+    makeTranslationKey,
+    sourceLang,
+    targetLang,
+    translations,
+    translateSettings,
+    refreshQuotaStatus,
+  ]);
+
+  const handleTranslateDocument = useCallback(async () => {
+    if (docPages.length === 0) return;
+    translateAbortRef.current?.abort();
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    setTranslateApiError(null);
+
+    const perPage = docPages.map((_, i) => getPageSourceParagraphs(i).paragraphs);
+    const totalParas = perPage.reduce((sum, arr) => sum + arr.length, 0);
+    if (totalParas === 0) {
+      setTranslateApiError('目前文件沒有可翻譯的文字段落。');
+      return;
+    }
+
+    let doneCount = 0;
+    setTranslateBatchProgress({
+      active: true,
+      scope: 'document',
+      done: 0,
+      total: totalParas,
+      currentPageNum: 1,
+    });
+
+    try {
+      for (let pIdx = 0; pIdx < docPages.length; pIdx++) {
+        const pageNum = docPages[pIdx].pageNumber;
+        const paras = perPage[pIdx];
+        for (let idx = 0; idx < paras.length; idx++) {
+          if (controller.signal.aborted) return;
+          const storeKey = makeTranslationKey(pageNum, idx, sourceLang, targetLang);
+          if (!translations[storeKey]) {
+            const translated = await translateText(paras[idx], sourceLang, targetLang, {
+              signal: controller.signal,
+              settings: translateSettings,
+              onQuotaChange: () => refreshQuotaStatus(),
+            });
+            setTranslations((prev) => ({ ...prev, [storeKey]: translated }));
+          }
+          doneCount += 1;
+          setTranslateBatchProgress({
+            active: true,
+            scope: 'document',
+            done: doneCount,
+            total: totalParas,
+            currentPageNum: pageNum,
+          });
+        }
+      }
+      refreshQuotaStatus();
+    } catch (err) {
+      refreshQuotaStatus();
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setTranslateApiError(err instanceof Error ? err.message : '整份文件翻譯失敗');
+    } finally {
+      setTranslateBatchProgress(null);
+    }
+  }, [
+    docPages,
+    getPageSourceParagraphs,
+    makeTranslationKey,
+    sourceLang,
+    targetLang,
+    translations,
+    translateSettings,
+    refreshQuotaStatus,
+  ]);
+
+  const handleStopTranslation = useCallback(() => {
+    translateAbortRef.current?.abort();
+    setTranslateBatchProgress(null);
+  }, []);
+
+  const handleCopyTranslatedPage = useCallback(async (): Promise<boolean> => {
+    const page = docPages[activePageIndex];
+    if (!page) return false;
+    const { paragraphs } = getPageSourceParagraphs(activePageIndex);
+    const lines = paragraphs
+      .map((_, idx) => getParagraphTranslation(page.pageNumber, idx))
+      .filter((v): v is string => Boolean(v));
+    if (lines.length === 0) return false;
+    try {
+      await navigator.clipboard.writeText(lines.join('\n\n'));
+      return true;
+    } catch {
+      return false;
+    }
+  }, [docPages, activePageIndex, getPageSourceParagraphs, getParagraphTranslation]);
+
+  const handleCopyCurrentPageSource = useCallback(async (): Promise<boolean> => {
+    const page = docPages[activePageIndex];
+    if (!page) return false;
+    const { paragraphs } = getPageSourceParagraphs(activePageIndex);
+    if (paragraphs.length === 0) return false;
+    try {
+      await navigator.clipboard.writeText(paragraphs.join('\n\n'));
+      return true;
+    } catch {
+      return false;
+    }
+  }, [docPages, activePageIndex, getPageSourceParagraphs]);
+
+  const handleExportTranslatedMarkdown = useCallback(() => {
+    if (!activeFile) return;
+    const mdLines: string[] = [
+      `# ${activeFile.name} — 雙語翻譯`,
+      `> 語言：${sourceLang} -> ${targetLang}`,
+      '',
+    ];
+
+    docPages.forEach((p, pageIdx) => {
+      const { paragraphs } = getPageSourceParagraphs(pageIdx);
+      if (paragraphs.length === 0) return;
+      const hasAny = paragraphs.some((_, idx) =>
+        Boolean(getParagraphTranslation(p.pageNumber, idx))
+      );
+      if (!hasAny && pageIdx !== activePageIndex) return;
+
+      mdLines.push(`## 第 ${p.pageNumber} 頁`, '');
+      paragraphs.forEach((src, idx) => {
+        const tgt = getParagraphTranslation(p.pageNumber, idx);
+        mdLines.push(`### 段落 ${idx + 1}`, '', src, '');
+        if (tgt) {
+          mdLines.push('**譯文：**', '', tgt, '');
+        }
+      });
+    });
+
+    const blob = new Blob([mdLines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const base = activeFile.name.replace(/\.pdf$/i, '');
+    triggerDownload(blob, `${base}_${targetLang}.md`);
+  }, [
+    activeFile,
+    sourceLang,
+    targetLang,
+    docPages,
+    getPageSourceParagraphs,
+    getParagraphTranslation,
+    activePageIndex,
+  ]);
+
+  const handleExportTranslatedDocx = useCallback(
+    async (includeSource: boolean) => {
+      if (!activeFile) return;
+      const exportPages = docPages
+        .map((p, pageIdx) => {
+          const { paragraphs } = getPageSourceParagraphs(pageIdx);
+          return {
+            pageNumber: p.pageNumber,
+            items: paragraphs.map((src, idx) => ({
+              source: src,
+              translated: getParagraphTranslation(p.pageNumber, idx),
+            })),
+          };
+        })
+        .filter((p) => p.items.length > 0);
+
+      const blob = await exportBilingualToDocx(exportPages, includeSource);
+      const base = activeFile.name.replace(/\.pdf$/i, '');
+      triggerDownload(blob, `${base}_${targetLang}.docx`);
+    },
+    [activeFile, docPages, getPageSourceParagraphs, getParagraphTranslation, targetLang]
+  );
 
   const searchMatches = searchQuery.trim()
     ? docPages
@@ -1859,6 +2260,24 @@ export function App() {
           </button>
           <button
             type="button"
+            title="翻譯 PDF 內容"
+            onClick={() => {
+              setTopView('document');
+              setActiveTool('translate');
+              setShowRightPane(true);
+              setMobilePane('inspector');
+            }}
+            className={`hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs font-medium cursor-pointer ${
+              topView === 'document' && activeTool === 'translate'
+                ? 'bg-[#FDF2F4] border border-[#C81432]/40 text-[#A80F28]'
+                : 'text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827]'
+            }`}
+          >
+            <Languages className="h-3.5 w-3.5 text-[#C81432]" />
+            <span>翻譯</span>
+          </button>
+          <button
+            type="button"
             title="搜尋內文 (Ctrl+F)"
             disabled={!activeFile}
             onClick={() => {
@@ -2204,6 +2623,9 @@ export function App() {
           onPointerLeave={() => {
             panStateRef.current = null;
           }}
+          onScroll={() => {
+            if (selectionPopover) setSelectionPopover(null);
+          }}
           onDragOver={(e) => {
             e.preventDefault();
             setIsDragging(true);
@@ -2487,6 +2909,29 @@ export function App() {
                       className="w-full h-auto block transition-transform duration-300"
                       style={{ transform: `rotate(${viewRotation}deg)` }}
                     />
+
+                    {/* Selectable PDF TextLayer for direct highlight-to-translate */}
+                    {canvasToolMode === 'select' &&
+                      viewRotation % 360 === 0 &&
+                      page.textContent &&
+                      activeTool !== 'annotate' &&
+                      activeTool !== 'measure' &&
+                      activeTool !== 'sign' &&
+                      activeTool !== 'redact' && (
+                        <PdfTextLayerOverlay
+                          textContent={page.textContent}
+                          baseViewport={page.baseViewport}
+                          pageWidthPt={page.width}
+                          rotation={viewRotation}
+                          onSelectText={(text, x, y) => {
+                            if (activeTool === 'translate' && autoTranslateSelection) {
+                              void handleSelectTranslate(text);
+                            } else {
+                              setSelectionPopover({ text, x, y });
+                            }
+                          }}
+                        />
+                      )}
 
                     {/* Crop Guide Overlay */}
                     {activeTool === 'crop' && (
@@ -2787,7 +3232,9 @@ export function App() {
           <aside
             className={`${
               mobilePane === 'inspector' ? 'flex w-full' : 'hidden'
-            } lg:flex lg:w-80 shrink-0 flex-col bg-white border-l border-[#D1D5DB]`}
+            } lg:flex ${
+              activeTool === 'translate' ? 'lg:w-[430px] xl:w-[470px]' : 'lg:w-80'
+            } shrink-0 flex-col bg-white border-l border-[#D1D5DB]`}
           >
             <div className="relative h-9 shrink-0 px-4 border-b border-[#E5E7EB] flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.16em] text-[#C81432]">
               <span>
@@ -4318,10 +4765,108 @@ export function App() {
                   </div>
                 </div>
               )}
+
+              {/* INSPECTOR 15: TRANSLATE PDF */}
+              {activeTool === 'translate' && (() => {
+                const currentPageObj = docPages[activePageIndex];
+                const { paragraphs, usingOcr } = getPageSourceParagraphs(activePageIndex);
+                const untranslatedPageChars = currentPageObj
+                  ? paragraphs.reduce(
+                      (sum, p, idx) =>
+                        sum +
+                        (getParagraphTranslation(currentPageObj.pageNumber, idx)
+                          ? 0
+                          : p.length),
+                      0
+                    )
+                  : 0;
+                const untranslatedDocChars = docPages.reduce((docSum, page, pIdx) => {
+                  const { paragraphs: pList } = getPageSourceParagraphs(pIdx);
+                  return (
+                    docSum +
+                    pList.reduce(
+                      (pSum, p, idx) =>
+                        pSum +
+                        (getParagraphTranslation(page.pageNumber, idx) ? 0 : p.length),
+                      0
+                    )
+                  );
+                }, 0);
+
+                return (
+                  <TranslateInspector
+                    hasActiveFile={Boolean(activeFile && docPages.length > 0)}
+                    currentPageNumber={currentPageObj?.pageNumber ?? 1}
+                    numPages={docPages.length}
+                    paragraphs={paragraphs}
+                    untranslatedPageChars={untranslatedPageChars}
+                    untranslatedDocChars={untranslatedDocChars}
+                    usingOcrFallback={usingOcr}
+                    sourceLang={sourceLang}
+                    targetLang={targetLang}
+                    autoTranslateSelection={autoTranslateSelection}
+                    settings={translateSettings}
+                    quotaStatus={quotaStatus}
+                    onSourceLangChange={setSourceLang}
+                    onTargetLangChange={setTargetLang}
+                    onToggleAutoTranslate={setAutoTranslateSelection}
+                    onUpdateSettings={handleUpdateTranslateSettings}
+                    getParagraphTranslation={getParagraphTranslation}
+                    translatingKey={translatingKey}
+                    batchProgress={translateBatchProgress}
+                    apiError={translateApiError}
+                    selectionState={selectionTranslateState}
+                    onClearSelection={() => setSelectionTranslateState(null)}
+                    onTranslateParagraph={(pNum, idx, txt) =>
+                      void handleTranslateParagraph(pNum, idx, txt)
+                    }
+                    onTranslatePage={() => void handleTranslatePage()}
+                    onTranslateDocument={() => void handleTranslateDocument()}
+                    onStopTranslation={handleStopTranslation}
+                    onDismissError={() => setTranslateApiError(null)}
+                    onClearCache={() => {
+                      clearTranslationCache();
+                      setTranslations({});
+                      setTranslateApiError(null);
+                    }}
+                    onCopyCurrentPage={handleCopyTranslatedPage}
+                    onCopyCurrentPageSource={handleCopyCurrentPageSource}
+                    onExportMarkdown={handleExportTranslatedMarkdown}
+                    onExportDocx={(inc) => void handleExportTranslatedDocx(inc)}
+                  />
+                );
+              })()}
             </div>
           </aside>
         )}
       </div>
+
+      {/* Floating Text Selection Translate Popover */}
+      {selectionPopover && (
+        <div
+          style={{ left: selectionPopover.x, top: selectionPopover.y }}
+          className="fixed z-50 -translate-x-1/2 -translate-y-full flex items-center gap-1.5 rounded-md bg-[#1F2937] text-white px-2 py-1.5 shadow-2xl border border-[#374151]"
+          role="dialog"
+          aria-label="選取文字翻譯"
+        >
+          <button
+            type="button"
+            onClick={() => void handleSelectTranslate(selectionPopover.text)}
+            className="inline-flex items-center gap-1.5 rounded-xs bg-[#C81432] hover:bg-[#A80F28] px-2.5 py-1 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Languages className="h-3.5 w-3.5" />
+            翻譯選取文字
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectionPopover(null)}
+            className="p-1 text-gray-400 hover:text-white cursor-pointer"
+            aria-label="關閉翻譯提示"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
         </>
       )}
 

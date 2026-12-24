@@ -1,4 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
+import type { PageViewport } from 'pdfjs-dist';
+import type { TextContent } from 'pdfjs-dist/types/src/display/api';
+import { extractParagraphsFromTextContent } from './pdfTranslate';
 
 export interface LoadedDocumentPage {
   pageNumber: number;
@@ -7,6 +10,9 @@ export interface LoadedDocumentPage {
   width: number;
   height: number;
   text: string;
+  paragraphs: string[];
+  textContent: TextContent | null;
+  baseViewport: PageViewport;
 }
 
 export interface PdfOutlineItem {
@@ -79,10 +85,13 @@ export async function renderDocumentForEditor(
       onProgress?.(i, pdf.numPages);
       const page = await pdf.getPage(i);
 
-      // Extract text content for Ctrl+F search & Word/Text export
+      // Extract text content for Ctrl+F search, Word/Text export, TextLayer & Translation
       let pageText = '';
+      let pageParagraphs: string[] = [];
+      let textContent: TextContent | null = null;
       try {
-        const textContent = await page.getTextContent();
+        textContent = await page.getTextContent();
+        pageParagraphs = extractParagraphsFromTextContent(textContent);
         pageText = textContent.items
           .map((item) => ('str' in item ? item.str : ''))
           .join(' ')
@@ -90,8 +99,11 @@ export async function renderDocumentForEditor(
           .trim();
       } catch {
         pageText = '';
+        pageParagraphs = [];
+        textContent = null;
       }
 
+      const baseViewport = page.getViewport({ scale: 1 });
       const previewVp = page.getViewport({ scale: 1.5 });
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.floor(previewVp.width));
@@ -126,6 +138,9 @@ export async function renderDocumentForEditor(
         width: previewVp.width / 1.5,
         height: previewVp.height / 1.5,
         text: pageText,
+        paragraphs: pageParagraphs,
+        textContent,
+        baseViewport,
       });
     }
   } finally {
