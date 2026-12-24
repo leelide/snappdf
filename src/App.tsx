@@ -124,6 +124,7 @@ import {
   type QuotaStatus,
   type TranslationSettings,
 } from './lib/pdfTranslate';
+import { BookmarksPanel } from './components/BookmarksPanel';
 import {
   CanvasOverlay,
   type AnnotateSubTool,
@@ -1004,13 +1005,10 @@ export function App() {
     setSelectedAnnotationId((prev) => (prev === id ? null : prev));
   }, []);
 
-  const handleToggleNativeLayer = useCallback(
-    async (layerId: string) => {
+  const applyNativeLayersVisibility = useCallback(
+    async (nextLayers: PdfNativeLayer[]) => {
       const bytes = activeFileBytesRef.current;
       if (!bytes) return;
-      const nextLayers = nativeLayers.map((l) =>
-        l.id === layerId ? { ...l, visible: !l.visible } : l
-      );
       setNativeLayers(nextLayers);
 
       nativeLayerAbortRef.current?.abort();
@@ -1039,7 +1037,25 @@ export function App() {
         }
       }
     },
-    [nativeLayers]
+    []
+  );
+
+  const handleToggleNativeLayer = useCallback(
+    async (layerId: string) => {
+      const nextLayers = nativeLayers.map((l) =>
+        l.id === layerId ? { ...l, visible: !l.visible } : l
+      );
+      await applyNativeLayersVisibility(nextLayers);
+    },
+    [nativeLayers, applyNativeLayersVisibility]
+  );
+
+  const handleSetAllNativeLayersVisible = useCallback(
+    async (visible: boolean) => {
+      const nextLayers = nativeLayers.map((l) => ({ ...l, visible }));
+      await applyNativeLayersVisibility(nextLayers);
+    },
+    [nativeLayers, applyNativeLayersVisibility]
   );
 
   const handleAddMeasurePoint = (pt: MeasurePoint, pageIdx: number) => {
@@ -2638,49 +2654,63 @@ export function App() {
         <>
       {/* 3. Main 3-Pane Adobe-Style Workspace */}
       <div className="flex-1 min-h-0 flex relative">
-        {/* LEFT PANE: Page Thumbnails (with Drag & Drop reorder in Organize mode) */}
+        {/* LEFT PANE: Adaptive Sidebar (Thumbnails / Bookmarks / Layers) */}
         {showLeftPane && (
           <aside
             className={`${
               mobilePane === 'pages' ? 'flex w-full' : 'hidden'
-            } lg:flex lg:w-52 shrink-0 flex-col bg-[#F9FAFB] border-r border-[#D1D5DB]`}
+            } lg:flex ${
+              leftSidebarTab === 'pages' ? 'lg:w-52' : 'lg:w-72 xl:w-80'
+            } shrink-0 flex-col bg-[#F9FAFB] border-r border-[#D1D5DB] transition-[width] duration-150`}
           >
-            <div className="h-9 shrink-0 px-1.5 border-b border-[#E5E7EB] flex items-center justify-between gap-0.5 font-mono text-[10px]">
-              <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => setLeftSidebarTab('pages')}
-                  className={`px-1.5 py-1 rounded-xs cursor-pointer ${
-                    leftSidebarTab === 'pages'
-                      ? 'bg-[#E5E7EB] text-[#A80F28]'
-                      : 'text-[#6B7280] hover:text-[#111827]'
-                  }`}
-                >
-                  {isOrganizeMode ? '調序' : '縮圖'} ({totalSidebarPages})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLeftSidebarTab('bookmarks')}
-                  className={`px-1.5 py-1 rounded-xs cursor-pointer ${
-                    leftSidebarTab === 'bookmarks'
-                      ? 'bg-[#E5E7EB] text-[#A80F28]'
-                      : 'text-[#6B7280] hover:text-[#111827]'
-                  }`}
-                >
-                  書籤 ({docOutline.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLeftSidebarTab('layers')}
-                  className={`px-1.5 py-1 rounded-xs cursor-pointer ${
-                    leftSidebarTab === 'layers'
-                      ? 'bg-[#E5E7EB] text-[#A80F28]'
-                      : 'text-[#6B7280] hover:text-[#111827]'
-                  }`}
-                >
-                  圖層 ({annLayers.length + nativeLayers.length})
-                </button>
-              </div>
+            <div className="h-10 shrink-0 bg-white border-b border-[#E5E7EB] grid grid-cols-3 text-[11px] font-medium">
+              {(
+                [
+                  {
+                    id: 'pages',
+                    label: isOrganizeMode ? '調序' : '縮圖',
+                    count: totalSidebarPages,
+                  },
+                  {
+                    id: 'bookmarks',
+                    label: '書籤',
+                    count: docOutline.length,
+                  },
+                  {
+                    id: 'layers',
+                    label: '圖層',
+                    count: annLayers.length + nativeLayers.length,
+                  },
+                ] as const
+              ).map((tab) => {
+                const isActive = leftSidebarTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setLeftSidebarTab(tab.id)}
+                    className={`relative flex items-center justify-center gap-1 px-1 cursor-pointer transition-colors ${
+                      isActive
+                        ? 'bg-[#FDF2F4]/70 text-[#A80F28] font-semibold'
+                        : 'text-[#6B7280] hover:text-[#111827] hover:bg-[#F8FAFC]'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span
+                      className={`font-mono text-[9.5px] px-1.5 py-0 rounded-full ${
+                        isActive
+                          ? 'bg-[#C81432] text-white'
+                          : 'bg-[#E5E7EB] text-[#6B7280]'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                    {isActive && (
+                      <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#C81432]" />
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
@@ -2688,6 +2718,7 @@ export function App() {
                 <LayersPanel
                   layers={annLayers}
                   activeLayerId={activeLayerId}
+                  currentPageIndex={activePageIndex}
                   annotations={annotations}
                   selectedAnnotationId={selectedAnnotationId}
                   nativeLayers={nativeLayers}
@@ -2710,6 +2741,9 @@ export function App() {
                     setAnnLayers((prev) =>
                       prev.map((l) => (l.id === id ? { ...l, visible: !l.visible } : l))
                     )
+                  }
+                  onSetAllLayersVisible={(visible) =>
+                    setAnnLayers((prev) => prev.map((l) => ({ ...l, visible })))
                   }
                   onToggleLayerLocked={(id) =>
                     setAnnLayers((prev) =>
@@ -2753,30 +2787,16 @@ export function App() {
                   }}
                   onDeleteAnnotationItem={handleDeleteAnnotation}
                   onToggleNativeLayer={(id) => void handleToggleNativeLayer(id)}
+                  onSetAllNativeLayersVisible={(vis) =>
+                    void handleSetAllNativeLayersVisible(vis)
+                  }
                 />
               ) : leftSidebarTab === 'bookmarks' ? (
-                docOutline.length === 0 ? (
-                  <p className="text-center text-xs text-[#9CA3AF] py-8">
-                    此文件無內建書籤目錄
-                  </p>
-                ) : (
-                  <div className="space-y-1">
-                    {docOutline.map((item, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => jumpToPage(item.pageIndex)}
-                        style={{ paddingLeft: `${8 + item.level * 12}px` }}
-                        className="w-full text-left py-1.5 pr-2 rounded-xs text-xs text-[#374151] hover:bg-[#E5E7EB] hover:text-[#A80F28] flex items-center justify-between gap-2 cursor-pointer"
-                      >
-                        <span className="truncate">{item.title}</span>
-                        <span className="font-mono text-[10px] text-[#6B7280] shrink-0">
-                          {item.pageIndex + 1}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )
+                <BookmarksPanel
+                  outline={docOutline}
+                  activePageIndex={activePageIndex}
+                  onJumpToPage={jumpToPage}
+                />
               ) : totalSidebarPages === 0 ? (
                 <p className="text-center text-xs text-[#9CA3AF] py-8">尚未開啟 PDF</p>
               ) : isOrganizeMode ? (
