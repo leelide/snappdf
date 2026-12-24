@@ -43,7 +43,7 @@ if ($LASTEXITCODE -ne 0) { throw "Git push 失敗，請確認網路或 GitHub �
 
 # 3. Build web/PWA dist + Windows Electron portable & unpacked executables
 Write-Host "[3/4] 正在建置網頁版並重新打包 Windows EXE（約 15-40 秒）..." -ForegroundColor Yellow
-npm run electron:build
+npm.cmd run electron:build
 if ($LASTEXITCODE -ne 0) { throw "electron:build 失敗" }
 
 # 4. Summary

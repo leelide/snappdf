@@ -132,10 +132,17 @@ async function renderSingleEditorPage(
   };
 }
 
+export interface PdfNativeLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+}
+
 export interface StreamDocumentCallbacks {
   onInitialReady: (payload: {
     pages: LoadedDocumentPage[];
     outline: PdfOutlineItem[];
+    nativeLayers: PdfNativeLayer[];
     totalPages: number;
     rawBytes: Uint8Array;
   }) => void;
@@ -170,11 +177,33 @@ export async function streamDocumentForEditor(
       outline = [];
     }
 
+    const nativeLayers: PdfNativeLayer[] = [];
+    try {
+      const ocgConfig = await pdf.getOptionalContentConfig();
+      if (ocgConfig) {
+        for (const [id, group] of ocgConfig) {
+          nativeLayers.push({
+            id: String(id),
+            name: (group as { name?: string })?.name || `圖層 ${nativeLayers.length + 1}`,
+            visible: Boolean(ocgConfig.isVisible(group)),
+          });
+        }
+      }
+    } catch {
+      // Ignore PDFs without OCG layers
+    }
+
     if (signal?.aborted) return;
 
     const total = pdf.numPages;
     if (total === 0) {
-      callbacks.onInitialReady({ pages: [], outline, totalPages: 0, rawBytes });
+      callbacks.onInitialReady({
+        pages: [],
+        outline,
+        nativeLayers,
+        totalPages: 0,
+        rawBytes,
+      });
       callbacks.onComplete();
       return;
     }
@@ -186,6 +215,7 @@ export async function streamDocumentForEditor(
     callbacks.onInitialReady({
       pages: [firstPage],
       outline,
+      nativeLayers,
       totalPages: total,
       rawBytes,
     });
@@ -245,4 +275,78 @@ export async function renderDocumentForEditor(
   });
 
   return { pages: collected, outline: resolvedOutline };
+}
+
+/**
+ * Re-renders preview and thumbnail images for pages when native PDF OCG layers are toggled.
+ */
+export async function rerenderPagesWithNativeLayers(
+  rawBytes: Uint8Array,
+  layerStates: PdfNativeLayer[],
+  onPageUpdated: (pageNumber: number, previewUrl: string, thumbnailUrl: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const loadingTask = pdfjsLib.getDocument({ data: rawBytes.slice() });
+  const pdf = await loadingTask.promise;
+
+  try {
+    const ocgConfig = await pdf.getOptionalContentConfig();
+    if (ocgConfig) {
+      for (const layer of layerStates) {
+        try {
+          ocgConfig.setVisibility(layer.id, layer.visible);
+        } catch {
+          // Ignore unknown group id
+        }
+      }
+    }
+
+    const ocgPromise = ocgConfig ? Promise.resolve(ocgConfig) : undefined;
+    for (let i = 1; i <= pdf.numPages; i++) {
+      if (signal?.aborted) return;
+      const page = await pdf.getPage(i);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const previewVp = page.getViewport({ scale: 1.5 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(previewVp.width));
+      canvas.height = Math.max(1, Math.floor(previewVp.height));
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({
+          canvas,
+          canvasContext: ctx,
+          viewport: previewVp,
+          optionalContentConfigPromise: ocgPromise,
+        }).promise;
+      }
+      const previewUrl = canvas.toDataURL('image/jpeg', 0.85);
+
+      const thumbW = Math.max(1, Math.floor(baseViewport.width * 0.3));
+      const thumbH = Math.max(1, Math.floor(baseViewport.height * 0.3));
+      const thumbCanvas = document.createElement('canvas');
+      thumbCanvas.width = thumbW;
+      thumbCanvas.height = thumbH;
+      const thumbCtx = thumbCanvas.getContext('2d', { alpha: false });
+      if (thumbCtx) {
+        thumbCtx.fillStyle = '#ffffff';
+        thumbCtx.fillRect(0, 0, thumbW, thumbH);
+        thumbCtx.drawImage(canvas, 0, 0, thumbW, thumbH);
+      }
+      const thumbnailUrl = thumbCanvas.toDataURL('image/jpeg', 0.7);
+
+      canvas.width = 0;
+      canvas.height = 0;
+      thumbCanvas.width = 0;
+      thumbCanvas.height = 0;
+      page.cleanup();
+
+      if (signal?.aborted) return;
+      onPageUpdated(i, previewUrl, thumbnailUrl);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  } finally {
+    await loadingTask.destroy();
+  }
 }

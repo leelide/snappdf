@@ -73,9 +73,11 @@ import {
 import { applyBatesNumbering, type BatesPosition } from './lib/pdfBates';
 import { cropPdfPages, splitPdfByPageCount } from './lib/pdfCropAndSplit';
 import {
+  DEFAULT_ANNOTATION_LAYER,
   exportAnnotatedPdf,
   type AnnotationKind,
   type PdfAnnotation,
+  type PdfLayer,
 } from './lib/pdfAnnotate';
 import {
   computeMeasurementValue,
@@ -92,8 +94,10 @@ import {
   type RenderedPdfPageImage,
 } from './lib/pdfConvert';
 import {
+  rerenderPagesWithNativeLayers,
   streamDocumentForEditor,
   type LoadedDocumentPage,
+  type PdfNativeLayer,
   type PdfOutlineItem,
 } from './lib/pdfViewer';
 import { protectPdfWithPassword, unlockPdfWithPassword } from './lib/pdfProtect';
@@ -120,7 +124,12 @@ import {
   type QuotaStatus,
   type TranslationSettings,
 } from './lib/pdfTranslate';
-import { CanvasOverlay } from './components/CanvasOverlay';
+import {
+  CanvasOverlay,
+  type AnnotateSubTool,
+  type TextAnnotationDefaults,
+} from './components/CanvasOverlay';
+import { LayersPanel } from './components/LayersPanel';
 import { PdfTextLayerOverlay } from './components/PdfTextLayerOverlay';
 import { SignaturePadModal } from './components/SignaturePadModal';
 import {
@@ -348,12 +357,29 @@ export function App() {
   const [batesColor, setBatesColor] = useState('#171614');
   const [isApplyingBates, setIsApplyingBates] = useState(false);
 
-  // Annotate state
+  // Annotate & Layers state
+  const [annSubTool, setAnnSubTool] = useState<AnnotateSubTool>('select');
   const [annKind, setAnnKind] = useState<AnnotationKind>('cloud');
   const [annColor, setAnnColor] = useState('#DC2626');
+  const [annHighlightOpacity, setAnnHighlightOpacity] = useState(0.38);
+  const [annStrokeWidth, setAnnStrokeWidth] = useState(2.4);
   const [annText, setAnnText] = useState('請確認此處尺寸');
   const [annStamp, setAnnStamp] = useState(STAMP_LABELS[0]);
+  const [annTextDefaults, setAnnTextDefaults] = useState<TextAnnotationDefaults>({
+    fontSize: 13,
+    bold: true,
+    bgColor: '#FFFFFF',
+    bgOpacity: 0.92,
+    borderStyle: 'solid',
+    textAlign: 'left',
+  });
   const [annotations, setAnnotations] = useState<PdfAnnotation[]>([]);
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
+  const [annLayers, setAnnLayers] = useState<PdfLayer[]>([DEFAULT_ANNOTATION_LAYER]);
+  const [activeLayerId, setActiveLayerId] = useState<string>(DEFAULT_ANNOTATION_LAYER.id);
+  const [nativeLayers, setNativeLayers] = useState<PdfNativeLayer[]>([]);
+  const [isUpdatingNativeLayers, setIsUpdatingNativeLayers] = useState(false);
+  const nativeLayerAbortRef = useRef<AbortController | null>(null);
   const [isExportingAnn, setIsExportingAnn] = useState(false);
 
   // Measure state
@@ -383,9 +409,9 @@ export function App() {
   const [isRenderingImages, setIsRenderingImages] = useState(false);
   const [renderImgProgress, setRenderImgProgress] = useState('');
 
-  // Bookmarks & Search (Ctrl+F) state
+  // Bookmarks, Layers & Search (Ctrl+F) state
   const [docOutline, setDocOutline] = useState<PdfOutlineItem[]>([]);
-  const [leftSidebarTab, setLeftSidebarTab] = useState<'pages' | 'bookmarks'>('pages');
+  const [leftSidebarTab, setLeftSidebarTab] = useState<'pages' | 'bookmarks' | 'layers'>('pages');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchMatchCursor, setSearchMatchCursor] = useState(0);
@@ -507,11 +533,17 @@ export function App() {
     setGlobalError(null);
     setRenderedImages([]);
     setAnnotations([]);
+    setSelectedAnnotationId(null);
+    setNativeLayers([]);
+    nativeLayerAbortRef.current?.abort();
     setMeasurements([]);
     setDraftMeasurePoints([]);
     setCompareResults([]);
     setPlacedSignatures([]);
     setRedactions([]);
+    setSelectedAnnotationId(null);
+    setNativeLayers([]);
+    nativeLayerAbortRef.current?.abort();
     setOcrResults([]);
     setTranslations({});
     setTranslateApiError(null);
@@ -528,11 +560,12 @@ export function App() {
       await streamDocumentForEditor(
         file,
         {
-          onInitialReady: ({ pages, outline, totalPages, rawBytes }) => {
+          onInitialReady: ({ pages, outline, nativeLayers: ocgLayers, totalPages, rawBytes }) => {
             if (docController.signal.aborted) return;
             activeFileBytesRef.current = rawBytes;
             setDocPages(pages);
             setDocOutline(outline);
+            setNativeLayers(ocgLayers);
             setIsLoadingDoc(false);
             setDocLoadProgress('');
             if (totalPages > pages.length) {
@@ -635,6 +668,9 @@ export function App() {
     setCompressedBlob(null);
     setRenderedImages([]);
     setAnnotations([]);
+    setSelectedAnnotationId(null);
+    setNativeLayers([]);
+    nativeLayerAbortRef.current?.abort();
     setMeasurements([]);
     setCompareResults([]);
     setPlacedSignatures([]);
@@ -659,7 +695,17 @@ export function App() {
         setShowPropertiesModal(false);
         setShowAboutModal(false);
         setIsSearchOpen(false);
+        setSelectedAnnotationId(null);
         return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnotationId) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+          e.preventDefault();
+          setAnnotations((prev) => prev.filter((a) => a.id !== selectedAnnotationId));
+          setSelectedAnnotationId(null);
+          return;
+        }
       }
       if (!e.ctrlKey && !e.metaKey) return;
       const key = e.key.toLowerCase();
@@ -702,7 +748,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeFile, closeActiveFile, showLeftPane, showRightPane, orgPages.length]);
+  }, [activeFile, closeActiveFile, showLeftPane, showRightPane, orgPages.length, selectedAnnotationId]);
 
   const runCompressForFile = useCallback(
     async (
@@ -939,7 +985,7 @@ export function App() {
     setIsExportingAnn(true);
     setGlobalError(null);
     try {
-      const blob = await exportAnnotatedPdf(activeFile, annotations);
+      const blob = await exportAnnotatedPdf(activeFile, annotations, annLayers);
       const base = activeFile.name.replace(/\.pdf$/i, '');
       triggerDownload(blob, `${base}_annotated.pdf`);
     } catch (err) {
@@ -948,6 +994,53 @@ export function App() {
       setIsExportingAnn(false);
     }
   };
+
+  const handleUpdateAnnotation = useCallback((id: string, patch: Partial<PdfAnnotation>) => {
+    setAnnotations((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)));
+  }, []);
+
+  const handleDeleteAnnotation = useCallback((id: string) => {
+    setAnnotations((prev) => prev.filter((a) => a.id !== id));
+    setSelectedAnnotationId((prev) => (prev === id ? null : prev));
+  }, []);
+
+  const handleToggleNativeLayer = useCallback(
+    async (layerId: string) => {
+      const bytes = activeFileBytesRef.current;
+      if (!bytes) return;
+      const nextLayers = nativeLayers.map((l) =>
+        l.id === layerId ? { ...l, visible: !l.visible } : l
+      );
+      setNativeLayers(nextLayers);
+
+      nativeLayerAbortRef.current?.abort();
+      const controller = new AbortController();
+      nativeLayerAbortRef.current = controller;
+      setIsUpdatingNativeLayers(true);
+
+      try {
+        await rerenderPagesWithNativeLayers(
+          bytes,
+          nextLayers,
+          (pageNum, previewUrl, thumbnailUrl) => {
+            setDocPages((prev) =>
+              prev.map((p) =>
+                p.pageNumber === pageNum ? { ...p, previewUrl, thumbnailUrl } : p
+              )
+            );
+          },
+          controller.signal
+        );
+      } catch {
+        // Ignore cancelled OCG re-render
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsUpdatingNativeLayers(false);
+        }
+      }
+    },
+    [nativeLayers]
+  );
 
   const handleAddMeasurePoint = (pt: MeasurePoint, pageIdx: number) => {
     const next = [...draftMeasurePoints, pt];
@@ -2332,10 +2425,12 @@ export function App() {
               setTopView('document');
               setActiveTool('annotate');
               setAnnKind('text');
+              setAnnSubTool('text');
+              setShowRightPane(true);
               setMobilePane('canvas');
             }}
             className={`hidden sm:inline-flex p-1.5 rounded-xs cursor-pointer ${
-              topView === 'document' && activeTool === 'annotate' && annKind === 'text'
+              topView === 'document' && activeTool === 'annotate' && annSubTool === 'text'
                 ? 'bg-[#E2E8F0] text-[#A80F28]'
                 : 'text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827]'
             }`}
@@ -2349,10 +2444,12 @@ export function App() {
               setTopView('document');
               setActiveTool('annotate');
               setAnnKind('highlight');
+              setAnnSubTool('highlight');
+              setShowRightPane(true);
               setMobilePane('canvas');
             }}
             className={`hidden sm:inline-flex p-1.5 rounded-xs cursor-pointer ${
-              topView === 'document' && activeTool === 'annotate' && annKind === 'highlight'
+              topView === 'document' && activeTool === 'annotate' && annSubTool === 'highlight'
                 ? 'bg-[#E2E8F0] text-[#A80F28]'
                 : 'text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827]'
             }`}
@@ -2548,12 +2645,12 @@ export function App() {
               mobilePane === 'pages' ? 'flex w-full' : 'hidden'
             } lg:flex lg:w-52 shrink-0 flex-col bg-[#F9FAFB] border-r border-[#D1D5DB]`}
           >
-            <div className="h-9 shrink-0 px-2 border-b border-[#E5E7EB] flex items-center justify-between gap-1 font-mono text-[10px]">
-              <div className="flex items-center gap-1">
+            <div className="h-9 shrink-0 px-1.5 border-b border-[#E5E7EB] flex items-center justify-between gap-0.5 font-mono text-[10px]">
+              <div className="flex items-center gap-0.5">
                 <button
                   type="button"
                   onClick={() => setLeftSidebarTab('pages')}
-                  className={`px-2 py-1 rounded-xs cursor-pointer ${
+                  className={`px-1.5 py-1 rounded-xs cursor-pointer ${
                     leftSidebarTab === 'pages'
                       ? 'bg-[#E5E7EB] text-[#A80F28]'
                       : 'text-[#6B7280] hover:text-[#111827]'
@@ -2564,7 +2661,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setLeftSidebarTab('bookmarks')}
-                  className={`px-2 py-1 rounded-xs cursor-pointer ${
+                  className={`px-1.5 py-1 rounded-xs cursor-pointer ${
                     leftSidebarTab === 'bookmarks'
                       ? 'bg-[#E5E7EB] text-[#A80F28]'
                       : 'text-[#6B7280] hover:text-[#111827]'
@@ -2572,11 +2669,92 @@ export function App() {
                 >
                   書籤 ({docOutline.length})
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftSidebarTab('layers')}
+                  className={`px-1.5 py-1 rounded-xs cursor-pointer ${
+                    leftSidebarTab === 'layers'
+                      ? 'bg-[#E5E7EB] text-[#A80F28]'
+                      : 'text-[#6B7280] hover:text-[#111827]'
+                  }`}
+                >
+                  圖層 ({annLayers.length + nativeLayers.length})
+                </button>
               </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
-              {leftSidebarTab === 'bookmarks' ? (
+              {leftSidebarTab === 'layers' ? (
+                <LayersPanel
+                  layers={annLayers}
+                  activeLayerId={activeLayerId}
+                  annotations={annotations}
+                  selectedAnnotationId={selectedAnnotationId}
+                  nativeLayers={nativeLayers}
+                  isUpdatingNativeLayers={isUpdatingNativeLayers}
+                  onSelectActiveLayer={setActiveLayerId}
+                  onAddLayer={(name) => {
+                    const id = crypto.randomUUID();
+                    setAnnLayers((prev) => [
+                      ...prev,
+                      { id, name, visible: true, locked: false, opacity: 1 },
+                    ]);
+                    setActiveLayerId(id);
+                  }}
+                  onRenameLayer={(id, name) =>
+                    setAnnLayers((prev) =>
+                      prev.map((l) => (l.id === id ? { ...l, name } : l))
+                    )
+                  }
+                  onToggleLayerVisible={(id) =>
+                    setAnnLayers((prev) =>
+                      prev.map((l) => (l.id === id ? { ...l, visible: !l.visible } : l))
+                    )
+                  }
+                  onToggleLayerLocked={(id) =>
+                    setAnnLayers((prev) =>
+                      prev.map((l) => (l.id === id ? { ...l, locked: !l.locked } : l))
+                    )
+                  }
+                  onChangeLayerOpacity={(id, opacity) =>
+                    setAnnLayers((prev) =>
+                      prev.map((l) => (l.id === id ? { ...l, opacity } : l))
+                    )
+                  }
+                  onMoveLayer={(id, dir) =>
+                    setAnnLayers((prev) => {
+                      const idx = prev.findIndex((l) => l.id === id);
+                      if (idx < 0) return prev;
+                      const targetIdx = dir === 'up' ? idx - 1 : idx + 1;
+                      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+                      const copy = [...prev];
+                      const [moved] = copy.splice(idx, 1);
+                      copy.splice(targetIdx, 0, moved);
+                      return copy;
+                    })
+                  }
+                  onDeleteLayer={(id) => {
+                    if (annLayers.length <= 1) return;
+                    const fallback = annLayers.find((l) => l.id !== id) ?? DEFAULT_ANNOTATION_LAYER;
+                    setAnnLayers((prev) => prev.filter((l) => l.id !== id));
+                    setAnnotations((prev) =>
+                      prev.filter((a) => (a.layerId ?? DEFAULT_ANNOTATION_LAYER.id) !== id)
+                    );
+                    if (activeLayerId === id) {
+                      setActiveLayerId(fallback.id);
+                    }
+                  }}
+                  onSelectAnnotationItem={(ann) => {
+                    setActiveTool('annotate');
+                    setAnnSubTool('select');
+                    setSelectedAnnotationId(ann.id);
+                    setShowRightPane(true);
+                    jumpToPage(ann.pageIndex);
+                  }}
+                  onDeleteAnnotationItem={handleDeleteAnnotation}
+                  onToggleNativeLayer={(id) => void handleToggleNativeLayer(id)}
+                />
+              ) : leftSidebarTab === 'bookmarks' ? (
                 docOutline.length === 0 ? (
                   <p className="text-center text-xs text-[#9CA3AF] py-8">
                     此文件無內建書籤目錄
@@ -3137,14 +3315,23 @@ export function App() {
                         pageIndex={idx}
                         pageWidthPt={page.width}
                         pageHeightPt={page.height}
-                        activeAnnotationKind={annKind}
+                        annSubTool={annSubTool}
                         activeAnnotationColor={annColor}
+                        activeHighlightOpacity={annHighlightOpacity}
+                        activeStrokeWidth={annStrokeWidth}
                         activeTextValue={annText}
                         activeStampLabel={annStamp}
+                        textDefaults={annTextDefaults}
                         annotations={annotations}
+                        layers={annLayers}
+                        activeLayerId={activeLayerId}
+                        selectedAnnotationId={selectedAnnotationId}
+                        onSelectAnnotation={setSelectedAnnotationId}
                         onAddAnnotation={(ann) =>
                           setAnnotations((prev) => [...prev, ann])
                         }
+                        onUpdateAnnotation={handleUpdateAnnotation}
+                        onDeleteAnnotation={handleDeleteAnnotation}
                         activeMeasureKind={measureKind}
                         measureScaleRatio={measureScaleRatio}
                         measureUnit={measureUnit}
@@ -4157,113 +4344,487 @@ export function App() {
               )}
 
               {/* INSPECTOR 6: ANNOTATE */}
-              {activeTool === 'annotate' && (
-                <div className="space-y-4">
-                  <p className="text-xs text-[#6B7280]">
-                    直接在中央畫布上拖曳或點擊標記，支援工程雲朵框與圖章。
-                  </p>
+              {activeTool === 'annotate' && (() => {
+                const selectedAnn =
+                  annotations.find((a) => a.id === selectedAnnotationId) ?? null;
+                const activeLayerObj =
+                  annLayers.find((l) => l.id === activeLayerId) ?? annLayers[0];
+                const effectiveKind: AnnotationKind = selectedAnn
+                  ? selectedAnn.kind
+                  : annSubTool === 'select'
+                    ? annKind
+                    : annSubTool;
+                const currentColor = selectedAnn ? selectedAnn.color : annColor;
+                const currentFontSize = selectedAnn?.fontSize ?? annTextDefaults.fontSize;
+                const currentBold = selectedAnn?.bold ?? annTextDefaults.bold;
+                const currentBgColor = selectedAnn?.bgColor ?? annTextDefaults.bgColor;
+                const currentBorderStyle =
+                  selectedAnn?.borderStyle ?? annTextDefaults.borderStyle;
+                const currentTextAlign =
+                  selectedAnn?.textAlign ?? annTextDefaults.textAlign;
+                const currentHighlightOpacity =
+                  selectedAnn?.opacity ?? annHighlightOpacity;
+                const currentStrokeWidth =
+                  selectedAnn?.strokeWidth ?? annStrokeWidth;
 
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {(
-                      [
-                        { id: 'cloud', label: '雲朵框 Cloud' },
-                        { id: 'arrow', label: '箭頭 Arrow' },
-                        { id: 'highlight', label: '螢光筆' },
-                        { id: 'text', label: '文字方塊' },
-                        { id: 'stamp', label: '工程圖章' },
-                      ] as const
-                    ).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => setAnnKind(item.id)}
-                        className={`py-2 px-2 rounded-sm border text-xs cursor-pointer ${
-                          annKind === item.id
-                            ? 'bg-[#FDF2F4] border-[#C81432] text-[#A80F28]'
-                            : 'bg-[#F1F5F9] border-[#E2E8F0] text-[#6B7280]'
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
+                const updateSelectedOrDefaultColor = (hex: string) => {
+                  setAnnColor(hex);
+                  if (selectedAnn) {
+                    handleUpdateAnnotation(selectedAnn.id, { color: hex });
+                  }
+                };
 
-                  {annKind === 'text' && (
-                    <input
-                      type="text"
-                      value={annText}
-                      onChange={(e) => setAnnText(e.target.value)}
-                      placeholder="點擊畫布放置的文字..."
-                      className="w-full rounded-sm bg-[#F8FAFC] border border-[#CBD5E1] px-3 py-2 text-xs"
-                    />
-                  )}
-
-                  {annKind === 'stamp' && (
-                    <select
-                      value={annStamp}
-                      onChange={(e) => setAnnStamp(e.target.value)}
-                      className="w-full rounded-sm bg-[#F8FAFC] border border-[#CBD5E1] px-3 py-2 text-xs"
-                    >
-                      {STAMP_LABELS.map((s) => (
-                        <option key={s} value={s}>
-                          {s}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-[10px] text-[#6B7280]">標註顏色</span>
-                    <div className="flex gap-2">
-                      {['#DC2626', '#D97706', '#2563EB', '#16A34A', '#FACC15'].map((hex) => (
+                return (
+                  <div className="space-y-3.5">
+                    {/* Active Layer Quick Bar */}
+                    <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-sm p-2 space-y-1.5">
+                      <div className="flex items-center justify-between text-[10.5px]">
+                        <span className="font-mono text-[#6B7280]">目前繪製圖層</span>
                         <button
-                          key={hex}
                           type="button"
-                          onClick={() => setAnnColor(hex)}
-                          className={`h-5 w-5 rounded-full border cursor-pointer ${
-                            annColor === hex ? 'ring-2 ring-white' : 'border-white/25'
+                          onClick={() => {
+                            setShowLeftPane(true);
+                            setLeftSidebarTab('layers');
+                            setMobilePane('pages');
+                          }}
+                          className="text-[#A80F28] hover:underline font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Layers className="h-3 w-3" />
+                          管理圖層 ({annLayers.length})
+                        </button>
+                      </div>
+                      <select
+                        value={activeLayerId}
+                        onChange={(e) => setActiveLayerId(e.target.value)}
+                        className="w-full rounded-xs bg-white border border-[#CBD5E1] px-2 py-1 text-xs text-[#111827]"
+                      >
+                        {annLayers.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.name}
+                            {l.locked ? ' [已鎖定]' : ''}
+                            {!l.visible ? ' [已隱藏]' : ''}
+                          </option>
+                        ))}
+                      </select>
+                      {activeLayerObj?.locked && (
+                        <p className="text-[10.5px] text-amber-700">
+                          此圖層已鎖定，請先於「管理圖層」解鎖後再新增或編輯。
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Tool Picker including Select/Edit */}
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { id: 'select', label: '選取 / 編輯移動' },
+                          { id: 'highlight', label: '螢光筆' },
+                          { id: 'text', label: '文字方塊' },
+                          { id: 'arrow', label: '箭頭 Arrow' },
+                          { id: 'cloud', label: '雲朵框 Cloud' },
+                          { id: 'stamp', label: '工程圖章' },
+                        ] as const
+                      ).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setAnnSubTool(item.id);
+                            if (item.id !== 'select') {
+                              setAnnKind(item.id);
+                            }
+                          }}
+                          className={`py-1.5 px-2 rounded-sm border text-xs cursor-pointer ${
+                            annSubTool === item.id
+                              ? 'bg-[#FDF2F4] border-[#C81432] text-[#A80F28] font-semibold'
+                              : 'bg-[#F1F5F9] border-[#E2E8F0] text-[#6B7280]'
                           }`}
-                          style={{ backgroundColor: hex }}
-                        />
+                        >
+                          {item.label}
+                        </button>
                       ))}
                     </div>
-                  </div>
 
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      disabled={annotations.length === 0}
-                      onClick={() => setAnnotations((prev) => prev.slice(0, -1))}
-                      className="flex-1 rounded-sm border border-[#CBD5E1] bg-[#F1F5F9] py-1.5 text-xs inline-flex items-center justify-center gap-1 disabled:opacity-30 cursor-pointer"
-                    >
-                      <Undo2 className="h-3.5 w-3.5" />
-                      復原
-                    </button>
-                    <button
-                      type="button"
-                      disabled={annotations.length === 0}
-                      onClick={() => setAnnotations([])}
-                      className="flex-1 rounded-sm border border-[#CBD5E1] bg-[#F1F5F9] py-1.5 text-xs text-rose-600 disabled:opacity-30 cursor-pointer"
-                    >
-                      清空 ({annotations.length})
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={!activeFile || annotations.length === 0 || isExportingAnn}
-                    onClick={() => void handleExportAnnotations()}
-                    className="brass-btn w-full rounded-sm py-2.5 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-35 cursor-pointer"
-                  >
-                    {isExportingAnn ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Download className="h-3.5 w-3.5" />
+                    {/* Selected Object Info Banner */}
+                    {selectedAnn && (
+                      <div className="bg-blue-50 border border-blue-200 rounded-sm p-2.5 space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-blue-900">
+                            已選取：{
+                              selectedAnn.kind === 'highlight'
+                                ? '螢光筆'
+                                : selectedAnn.kind === 'text'
+                                  ? '文字方塊'
+                                  : selectedAnn.kind === 'arrow'
+                                    ? '箭頭'
+                                    : selectedAnn.kind === 'cloud'
+                                      ? '雲朵框'
+                                      : '工程圖章'
+                            } (P.{selectedAnn.pageIndex + 1})
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cloneId = crypto.randomUUID();
+                                setAnnotations((prev) => [
+                                  ...prev,
+                                  {
+                                    ...selectedAnn,
+                                    id: cloneId,
+                                    x: Math.min(0.92, selectedAnn.x + 0.025),
+                                    y: Math.min(0.92, selectedAnn.y + 0.025),
+                                    x2:
+                                      selectedAnn.x2 !== undefined
+                                        ? Math.min(0.95, selectedAnn.x2 + 0.025)
+                                        : undefined,
+                                    y2:
+                                      selectedAnn.y2 !== undefined
+                                        ? Math.min(0.95, selectedAnn.y2 + 0.025)
+                                        : undefined,
+                                  },
+                                ]);
+                                setSelectedAnnotationId(cloneId);
+                              }}
+                              className="px-1.5 py-0.5 rounded-xs bg-white border border-blue-300 text-[10.5px] text-blue-800 cursor-pointer"
+                            >
+                              複製
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAnnotation(selectedAnn.id)}
+                              className="px-1.5 py-0.5 rounded-xs bg-white border border-rose-300 text-[10.5px] text-rose-700 cursor-pointer"
+                            >
+                              刪除
+                            </button>
+                          </div>
+                        </div>
+                        <p className="text-[10.5px] text-blue-700 leading-snug">
+                          可直接拖曳畫布上的物件移動位置，或拖拉藍色／圓形控制點調整長短大小（按 Delete 刪除）。
+                        </p>
+                      </div>
                     )}
-                    燒錄標註並匯出 PDF
-                  </button>
-                </div>
-              )}
+
+                    {/* Detailed Text Box Controls */}
+                    {effectiveKind === 'text' && (
+                      <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-sm p-2.5 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono text-[10px] text-[#6B7280]">
+                            文字內容（支援多行・雙擊畫布可直接編輯）
+                          </span>
+                        </div>
+                        <textarea
+                          rows={3}
+                          value={selectedAnn ? selectedAnn.text ?? '' : annText}
+                          onChange={(e) => {
+                            if (selectedAnn) {
+                              handleUpdateAnnotation(selectedAnn.id, { text: e.target.value });
+                            } else {
+                              setAnnText(e.target.value);
+                            }
+                          }}
+                          placeholder="輸入多行標註說明..."
+                          className="w-full rounded-xs bg-white border border-[#CBD5E1] px-2.5 py-1.5 text-xs resize-y"
+                        />
+
+                        <div className="space-y-1">
+                          <div className="flex justify-between font-mono text-[10px] text-[#6B7280]">
+                            <span>字體大小</span>
+                            <span className="text-[#A80F28]">{currentFontSize} pt</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={9}
+                            max={32}
+                            step={1}
+                            value={currentFontSize}
+                            onChange={(e) => {
+                              const size = Number(e.target.value);
+                              setAnnTextDefaults((prev) => ({ ...prev, fontSize: size }));
+                              if (selectedAnn) {
+                                handleUpdateAnnotation(selectedAnn.id, { fontSize: size });
+                              }
+                            }}
+                            className="w-full accent-[#C81432]"
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextBold = !currentBold;
+                              setAnnTextDefaults((prev) => ({ ...prev, bold: nextBold }));
+                              if (selectedAnn) {
+                                handleUpdateAnnotation(selectedAnn.id, { bold: nextBold });
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-xs border text-xs font-bold cursor-pointer ${
+                              currentBold
+                                ? 'bg-[#FDF2F4] border-[#C81432] text-[#A80F28]'
+                                : 'bg-white border-[#CBD5E1] text-[#6B7280]'
+                            }`}
+                          >
+                            B 粗體
+                          </button>
+
+                          <div className="inline-flex rounded-xs border border-[#CBD5E1] bg-white overflow-hidden">
+                            {(
+                              [
+                                { id: 'left', label: '靠左' },
+                                { id: 'center', label: '置中' },
+                                { id: 'right', label: '靠右' },
+                              ] as const
+                            ).map((al) => (
+                              <button
+                                key={al.id}
+                                type="button"
+                                onClick={() => {
+                                  setAnnTextDefaults((prev) => ({
+                                    ...prev,
+                                    textAlign: al.id,
+                                  }));
+                                  if (selectedAnn) {
+                                    handleUpdateAnnotation(selectedAnn.id, {
+                                      textAlign: al.id,
+                                    });
+                                  }
+                                }}
+                                className={`px-2 py-1 text-[10.5px] cursor-pointer ${
+                                  currentTextAlign === al.id
+                                    ? 'bg-[#FDF2F4] text-[#A80F28] font-semibold'
+                                    : 'text-[#6B7280]'
+                                }`}
+                              >
+                                {al.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="space-y-1">
+                            <span className="block font-mono text-[10px] text-[#6B7280]">
+                              背景底色
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {[
+                                { hex: '#FFFFFF', title: '純白' },
+                                { hex: '#FEF9C3', title: '便條黃' },
+                                { hex: '#EFF6FF', title: '工程藍' },
+                                { hex: '#FEE2E2', title: '淡警示紅' },
+                                { hex: 'transparent', title: '透明無底' },
+                              ].map((bg) => (
+                                <button
+                                  key={bg.hex}
+                                  type="button"
+                                  title={bg.title}
+                                  onClick={() => {
+                                    setAnnTextDefaults((prev) => ({
+                                      ...prev,
+                                      bgColor: bg.hex,
+                                    }));
+                                    if (selectedAnn) {
+                                      handleUpdateAnnotation(selectedAnn.id, {
+                                        bgColor: bg.hex,
+                                      });
+                                    }
+                                  }}
+                                  className={`h-5 w-5 rounded-xs border cursor-pointer ${
+                                    currentBgColor === bg.hex
+                                      ? 'ring-2 ring-[#C81432] border-[#C81432]'
+                                      : 'border-[#CBD5E1]'
+                                  }`}
+                                  style={{
+                                    backgroundColor:
+                                      bg.hex === 'transparent' ? '#F3F4F6' : bg.hex,
+                                    backgroundImage:
+                                      bg.hex === 'transparent'
+                                        ? 'linear-gradient(45deg, #cbd5e1 25%, transparent 25%, transparent 75%, #cbd5e1 75%)'
+                                        : undefined,
+                                    backgroundSize: '8px 8px',
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <span className="block font-mono text-[10px] text-[#6B7280]">
+                              框線樣式
+                            </span>
+                            <select
+                              value={currentBorderStyle}
+                              onChange={(e) => {
+                                const bs = e.target.value as 'solid' | 'dashed' | 'none';
+                                setAnnTextDefaults((prev) => ({
+                                  ...prev,
+                                  borderStyle: bs,
+                                }));
+                                if (selectedAnn) {
+                                  handleUpdateAnnotation(selectedAnn.id, {
+                                    borderStyle: bs,
+                                  });
+                                }
+                              }}
+                              className="w-full rounded-xs bg-white border border-[#CBD5E1] px-2 py-1 text-[11px]"
+                            >
+                              <option value="solid">實線外框</option>
+                              <option value="dashed">虛線外框</option>
+                              <option value="none">無外框</option>
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Highlighter Opacity & Tip */}
+                    {effectiveKind === 'highlight' && (
+                      <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-sm p-2.5 space-y-2">
+                        <div className="flex justify-between font-mono text-[10px] text-[#6B7280]">
+                          <span>螢光筆不透明度</span>
+                          <span className="text-[#A80F28]">
+                            {Math.round(currentHighlightOpacity * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.15}
+                          max={0.75}
+                          step={0.05}
+                          value={currentHighlightOpacity}
+                          onChange={(e) => {
+                            const op = Number(e.target.value);
+                            setAnnHighlightOpacity(op);
+                            if (selectedAnn) {
+                              handleUpdateAnnotation(selectedAnn.id, { opacity: op });
+                            }
+                          }}
+                          className="w-full accent-[#C81432]"
+                        />
+                        <p className="text-[10.5px] text-[#6B7280]">
+                          拖曳畫布上螢光筆的左右或上下控制點，即可自由調整長短與寬窄。
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Arrow & Cloud Stroke Width */}
+                    {(effectiveKind === 'arrow' || effectiveKind === 'cloud') && (
+                      <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-sm p-2.5 space-y-1.5">
+                        <div className="flex justify-between font-mono text-[10px] text-[#6B7280]">
+                          <span>線條粗細</span>
+                          <span className="text-[#A80F28]">{currentStrokeWidth} px</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={1.5}
+                          max={7}
+                          step={0.5}
+                          value={currentStrokeWidth}
+                          onChange={(e) => {
+                            const sw = Number(e.target.value);
+                            setAnnStrokeWidth(sw);
+                            if (selectedAnn) {
+                              handleUpdateAnnotation(selectedAnn.id, { strokeWidth: sw });
+                            }
+                          }}
+                          className="w-full accent-[#C81432]"
+                        />
+                      </div>
+                    )}
+
+                    {effectiveKind === 'stamp' && (
+                      <select
+                        value={selectedAnn ? selectedAnn.text ?? annStamp : annStamp}
+                        onChange={(e) => {
+                          setAnnStamp(e.target.value);
+                          if (selectedAnn) {
+                            handleUpdateAnnotation(selectedAnn.id, { text: e.target.value });
+                          }
+                        }}
+                        className="w-full rounded-sm bg-[#F8FAFC] border border-[#CBD5E1] px-3 py-2 text-xs"
+                      >
+                        {STAMP_LABELS.map((s) => (
+                          <option key={s} value={s}>
+                            {s}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] text-[#6B7280]">標註顏色</span>
+                      <div className="flex gap-1.5">
+                        {[
+                          '#DC2626',
+                          '#D97706',
+                          '#2563EB',
+                          '#16A34A',
+                          '#FACC15',
+                          '#4ADE80',
+                          '#38BDF8',
+                          '#F472B6',
+                        ].map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => updateSelectedOrDefaultColor(hex)}
+                            className={`h-5 w-5 rounded-full border cursor-pointer ${
+                              currentColor === hex
+                                ? 'ring-2 ring-[#C81432] border-white'
+                                : 'border-black/15'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={annotations.length === 0}
+                        onClick={() => {
+                          const last = annotations[annotations.length - 1];
+                          setAnnotations((prev) => prev.slice(0, -1));
+                          if (last && selectedAnnotationId === last.id) {
+                            setSelectedAnnotationId(null);
+                          }
+                        }}
+                        className="flex-1 rounded-sm border border-[#CBD5E1] bg-[#F1F5F9] py-1.5 text-xs inline-flex items-center justify-center gap-1 disabled:opacity-30 cursor-pointer"
+                      >
+                        <Undo2 className="h-3.5 w-3.5" />
+                        復原
+                      </button>
+                      <button
+                        type="button"
+                        disabled={annotations.length === 0}
+                        onClick={() => {
+                          setAnnotations([]);
+                          setSelectedAnnotationId(null);
+                        }}
+                        className="flex-1 rounded-sm border border-[#CBD5E1] bg-[#F1F5F9] py-1.5 text-xs text-rose-600 disabled:opacity-30 cursor-pointer"
+                      >
+                        清空 ({annotations.length})
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!activeFile || annotations.length === 0 || isExportingAnn}
+                      onClick={() => void handleExportAnnotations()}
+                      className="brass-btn w-full rounded-sm py-2.5 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-35 cursor-pointer"
+                    >
+                      {isExportingAnn ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      燒錄顯示圖層標註並匯出 PDF
+                    </button>
+                  </div>
+                );
+              })()}
 
               {/* INSPECTOR 7: MEASURE */}
               {activeTool === 'measure' && (
