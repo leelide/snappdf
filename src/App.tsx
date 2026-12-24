@@ -92,7 +92,7 @@ import {
   type RenderedPdfPageImage,
 } from './lib/pdfConvert';
 import {
-  renderDocumentForEditor,
+  streamDocumentForEditor,
   type LoadedDocumentPage,
   type PdfOutlineItem,
 } from './lib/pdfViewer';
@@ -442,6 +442,14 @@ export function App() {
   );
   const translateAbortRef = useRef<AbortController | null>(null);
   const selectionTranslateAbortRef = useRef<AbortController | null>(null);
+  const docLoadAbortRef = useRef<AbortController | null>(null);
+  const activeFileBytesRef = useRef<Uint8Array | null>(null);
+  const baseOrgSourceIdRef = useRef<string | null>(null);
+  const syncedOrgMaxPageRef = useRef<number>(0);
+  const [streamingProgress, setStreamingProgress] = useState<{
+    loaded: number;
+    total: number;
+  } | null>(null);
 
   const refreshQuotaStatus = useCallback((settingsOverride?: TranslationSettings) => {
     setQuotaStatus(getQuotaStatus(settingsOverride ?? translateSettings));
@@ -480,11 +488,21 @@ export function App() {
     compressAbortRef.current?.abort();
     translateAbortRef.current?.abort();
     selectionTranslateAbortRef.current?.abort();
+    docLoadAbortRef.current?.abort();
+    const docController = new AbortController();
+    docLoadAbortRef.current = docController;
+    activeFileBytesRef.current = null;
+    baseOrgSourceIdRef.current = null;
+    syncedOrgMaxPageRef.current = 0;
+
     setActiveFile(file);
     setRecentFiles((prev) => [
       file,
       ...prev.filter((f) => f.name !== file.name || f.size !== file.size),
     ].slice(0, 5));
+    setDocPages([]);
+    setOrgPages([]);
+    setOrgSources(new Map());
     setCompressedBlob(null);
     setGlobalError(null);
     setRenderedImages([]);
@@ -502,31 +520,114 @@ export function App() {
     setTranslateBatchProgress(null);
     setDocOutline([]);
     setActivePageIndex(0);
+    setStreamingProgress(null);
     setIsLoadingDoc(true);
-    setDocLoadProgress('正在開啟文件...');
+    setDocLoadProgress('正在開啟第 1 頁...');
 
     try {
-      const [viewerRes, orgData] = await Promise.all([
-        renderDocumentForEditor(file, (curr, total) => {
-          setDocLoadProgress(`載入頁面 ${curr} / ${total}...`);
-        }),
-        loadPdfPagesForOrganize(file),
-      ]);
-      setDocPages(viewerRes.pages);
-      setDocOutline(viewerRes.outline);
-      const sourceMap = new Map<string, SourcePdfEntry>();
-      sourceMap.set(orgData.source.id, orgData.source);
-      setOrgSources(sourceMap);
-      setOrgPages(orgData.pages);
+      await streamDocumentForEditor(
+        file,
+        {
+          onInitialReady: ({ pages, outline, totalPages, rawBytes }) => {
+            if (docController.signal.aborted) return;
+            activeFileBytesRef.current = rawBytes;
+            setDocPages(pages);
+            setDocOutline(outline);
+            setIsLoadingDoc(false);
+            setDocLoadProgress('');
+            if (totalPages > pages.length) {
+              setStreamingProgress({ loaded: pages.length, total: totalPages });
+            } else {
+              setStreamingProgress(null);
+            }
+          },
+          onBatchReady: (batch, loadedCount, totalPages) => {
+            if (docController.signal.aborted) return;
+            setDocPages((prev) => [...prev, ...batch]);
+            setStreamingProgress({ loaded: loadedCount, total: totalPages });
+          },
+          onComplete: () => {
+            if (docController.signal.aborted) return;
+            setStreamingProgress(null);
+          },
+        },
+        docController.signal
+      );
     } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : '無法開啟此 PDF 檔案');
+      if (!docController.signal.aborted) {
+        setGlobalError(err instanceof Error ? err.message : '無法開啟此 PDF 檔案');
+      }
     } finally {
-      setIsLoadingDoc(false);
-      setDocLoadProgress('');
+      if (!docController.signal.aborted) {
+        setIsLoadingDoc(false);
+        setDocLoadProgress('');
+        setStreamingProgress(null);
+      }
     }
   }, []);
 
+  // Lazily populate Organize mode from already-rendered docPages without re-parsing the PDF
+  useEffect(() => {
+    if (activeTool !== 'organize' || !activeFile) return;
+    const rawBytes = activeFileBytesRef.current;
+    if (!rawBytes || docPages.length === 0) return;
+
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (orgPages.length === 0) {
+        const sourceId = baseOrgSourceIdRef.current ?? crypto.randomUUID();
+        baseOrgSourceIdRef.current = sourceId;
+        syncedOrgMaxPageRef.current = docPages[docPages.length - 1]?.pageNumber ?? 0;
+        const sourceMap = new Map<string, SourcePdfEntry>();
+        sourceMap.set(sourceId, { id: sourceId, name: activeFile.name, bytes: rawBytes });
+        setOrgSources(sourceMap);
+        setOrgPages(
+          docPages.map((p) => ({
+            id: crypto.randomUUID(),
+            sourceFileId: sourceId,
+            sourceFileName: activeFile.name,
+            sourcePageIndex: p.pageNumber - 1,
+            rotation: 0,
+            selected: true,
+            thumbnailUrl: p.thumbnailUrl,
+          }))
+        );
+      } else if (
+        baseOrgSourceIdRef.current &&
+        orgSources.size === 1 &&
+        docPages.length > syncedOrgMaxPageRef.current
+      ) {
+        const baseId = baseOrgSourceIdRef.current;
+        const extra = docPages
+          .filter((p) => p.pageNumber > syncedOrgMaxPageRef.current)
+          .map((p) => ({
+            id: crypto.randomUUID(),
+            sourceFileId: baseId,
+            sourceFileName: activeFile.name,
+            sourcePageIndex: p.pageNumber - 1,
+            rotation: 0,
+            selected: true,
+            thumbnailUrl: p.thumbnailUrl,
+          }));
+        syncedOrgMaxPageRef.current = docPages[docPages.length - 1]?.pageNumber ?? syncedOrgMaxPageRef.current;
+        if (extra.length > 0) {
+          setOrgPages((prev) => [...prev, ...extra]);
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTool, activeFile, docPages, orgPages, orgSources.size]);
+
   const closeActiveFile = useCallback(() => {
+    docLoadAbortRef.current?.abort();
+    activeFileBytesRef.current = null;
+    baseOrgSourceIdRef.current = null;
+    syncedOrgMaxPageRef.current = 0;
+    setStreamingProgress(null);
     setActiveFile(null);
     setDocPages([]);
     setOrgPages([]);
@@ -2906,6 +3007,8 @@ export function App() {
                     <img
                       src={page.previewUrl}
                       alt={`Page ${page.pageNumber}`}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-auto block transition-transform duration-300"
                       style={{ transform: `rotate(${viewRotation}deg)` }}
                     />
@@ -5022,6 +5125,11 @@ export function App() {
               ? `第 ${activePageIndex + 1} / ${totalSidebarPages} 頁`
               : '就緒 · 未開啟文件'}
           </span>
+          {streamingProgress && (
+            <span className="text-[#C81432]">
+              背景補齊頁數 {streamingProgress.loaded}/{streamingProgress.total}
+            </span>
+          )}
           <span className="hidden sm:inline text-[#CBD5E1]">|</span>
           <span className="hidden sm:inline text-[#C81432]">100% 本機離線處理</span>
         </div>

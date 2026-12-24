@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { TextLayer, type PageViewport } from 'pdfjs-dist';
 import type { TextContent } from 'pdfjs-dist/types/src/display/api';
 
@@ -18,10 +18,32 @@ export function PdfTextLayerOverlay({
   onSelectText,
 }: PdfTextLayerOverlayProps) {
   const layerRef = useRef<HTMLDivElement | null>(null);
+  const [isNearViewport, setIsNearViewport] = useState(false);
+
+  // Virtualize TextLayer DOM spans so multi-page PDFs stay fast and responsive
+  useEffect(() => {
+    const container = layerRef.current;
+    if (!container) return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((e) => e.isIntersecting);
+        setIsNearViewport(visible);
+      },
+      { rootMargin: '400px 0px' }
+    );
+    io.observe(container);
+    return () => io.disconnect();
+  }, []);
 
   useEffect(() => {
     const container = layerRef.current;
     if (!container) return;
+
+    if (!isNearViewport) {
+      container.replaceChildren();
+      return;
+    }
 
     let cancelled = false;
     let activeTextLayer: TextLayer | null = null;
@@ -71,7 +93,7 @@ export function PdfTextLayerOverlay({
       observer.disconnect();
       activeTextLayer?.cancel();
     };
-  }, [textContent, baseViewport, pageWidthPt, rotation]);
+  }, [isNearViewport, textContent, baseViewport, pageWidthPt, rotation]);
 
   const handleMouseUp = () => {
     const container = layerRef.current;
