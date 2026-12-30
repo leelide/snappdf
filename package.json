@@ -2,7 +2,7 @@
   "name": "snappdf",
   "private": true,
   "version": "1.0.0",
-  "description": "SnapPDF — 本機離線專業 PDF 編輯器",
+  "description": "SnapPDF — 本機離線 PDF 工具",
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {

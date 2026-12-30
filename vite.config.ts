@@ -15,9 +15,9 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['icon-192.png', 'icon-512.png', 'gs/gs.js', 'gs/gs.wasm'],
       manifest: {
-        name: 'SnapPDF — 專業 PDF 編輯器',
+        name: 'SnapPDF',
         short_name: 'SnapPDF',
-        description: '100% 本機離線處理的專業 PDF 編輯與壓縮工作室。',
+        description: '100% 本機離線處理的 PDF 編輯與壓縮工具。',
         start_url: './',
         scope: './',
         theme_color: '#C81432',

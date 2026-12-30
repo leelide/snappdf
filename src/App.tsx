@@ -365,6 +365,7 @@ export function App() {
   const [compressProgress, setCompressProgress] = useState(0);
   const [compressStatusText, setCompressStatusText] = useState('');
   const [compressedBlob, setCompressedBlob] = useState<Blob | null>(null);
+  const [compressNotice, setCompressNotice] = useState<string | null>(null);
   const [autoSavedPath, setAutoSavedPath] = useState<string | null>(null);
   const compressAbortRef = useRef<AbortController | null>(null);
 
@@ -990,10 +991,11 @@ export function App() {
       setCompressStatusText('初始化引擎...');
       setGlobalError(null);
       setCompressedBlob(null);
+      setCompressNotice(null);
       setAutoSavedPath(null);
 
       try {
-        const blob =
+        let blob =
           modeToUse === 'smart'
             ? await compressWithGhostscript({
                 file: targetFile,
@@ -1015,9 +1017,34 @@ export function App() {
                 },
               });
 
+        if (blob.size >= targetFile.size) {
+          if (modeToUse === 'raster') {
+            setCompressStatusText('轉圖後體積較大，改試智慧無損最佳化...');
+            const smartFallback = await compressWithGhostscript({
+              file: targetFile,
+              preset: preset.gsSetting,
+              signal: controller.signal,
+            });
+            if (smartFallback.size < targetFile.size) {
+              blob = smartFallback;
+              setCompressNotice('偵測到此文件為向量/文字型 PDF，轉圖會變大，已自動切換為智慧無損壓縮。');
+            } else {
+              blob = new Blob([await targetFile.arrayBuffer()], {
+                type: 'application/pdf',
+              });
+              setCompressNotice('此 PDF 原已高度壓縮（如向量 CAD 圖面），為避免越壓越大已保留原檔大小。');
+            }
+          } else {
+            blob = new Blob([await targetFile.arrayBuffer()], {
+              type: 'application/pdf',
+            });
+            setCompressNotice('此 PDF 原已達最佳壓縮狀態，為避免越壓越大已保留原檔大小。');
+          }
+        }
+
         setCompressedBlob(blob);
         setCompressProgress(100);
-        setCompressStatusText('壓縮完成');
+        setCompressStatusText('處理完成');
 
         if (sourcePathForAutoSave && window.electronAPI?.saveCompressedNextToSource) {
           const saved = await window.electronAPI.saveCompressedNextToSource(
@@ -4998,6 +5025,11 @@ export function App() {
                           {formatBytes(compressedBlob.size)}
                         </strong>
                       </div>
+                      {compressNotice && (
+                        <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xs px-2.5 py-1.5 leading-relaxed">
+                          {compressNotice}
+                        </div>
+                      )}
                       {autoSavedPath && (
                         <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xs px-2.5 py-1.5 break-all">
                           已自動儲存至：{autoSavedPath}
@@ -7199,7 +7231,7 @@ export function App() {
               <img src="./icon-192.png" alt="SnapPDF" className="h-10 w-10 rounded-sm" />
               <div>
                 <h3 className="text-sm font-bold text-[#111827]">SnapPDF v1.0.0</h3>
-                <p className="text-[11px] text-[#C81432]">100% 本機離線專業 PDF 編輯器</p>
+                <p className="text-[11px] text-[#C81432]">100% 本機離線 PDF 工具</p>
               </div>
             </div>
             <p className="text-[#6B7280] leading-relaxed">

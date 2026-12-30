@@ -73,10 +73,21 @@ ctx.onmessage = async (event: MessageEvent<GsWorkerRequest>) => {
       statusText: extraArgs ? '處理 PDF 安全性設定中...' : '智慧壓縮中（保留可選取文字）...',
     });
 
+    const isCompressionOnly = !extraArgs || extraArgs.length === 0;
     const args = [
       '-sDEVICE=pdfwrite',
-      '-dCompatibilityLevel=1.4',
+      isCompressionOnly ? '-dCompatibilityLevel=1.5' : '-dCompatibilityLevel=1.4',
       ...(preset ? [`-dPDFSETTINGS=/${preset}`] : []),
+      ...(isCompressionOnly
+        ? [
+            '-dDetectDuplicateImages=true',
+            '-dCompressFonts=true',
+            '-dSubsetFonts=true',
+            '-dDownsampleColorImages=true',
+            '-dDownsampleGrayImages=true',
+            '-dDownsampleMonoImages=true',
+          ]
+        : []),
       ...(extraArgs ?? []),
       '-dNOPAUSE',
       '-dQUIET',
