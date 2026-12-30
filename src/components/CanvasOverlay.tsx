@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { ExternalLink, MessageSquare, X } from 'lucide-react';
 import {
   buildRevisionCloudSvgPath,
   DEFAULT_ANNOTATION_LAYER,
@@ -94,6 +94,7 @@ interface CanvasOverlayProps {
   // Redact props
   redactions: RedactionBox[];
   onAddRedaction: (box: RedactionBox) => void;
+  onJumpToPage?: (pageIndex: number) => void;
 }
 
 function clamp01(val: number): number {
@@ -140,11 +141,13 @@ export function CanvasOverlay({
   onAddSignature,
   redactions,
   onAddRedaction,
+  onJumpToPage,
 }: CanvasOverlayProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
   const inlineInputRef = useRef<HTMLTextAreaElement>(null);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
+  const [penDraft, setPenDraft] = useState<Array<{ x: number; y: number }>>([]);
   const [interaction, setInteraction] = useState<ActiveInteraction | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [editingDraftText, setEditingDraftText] = useState<string>('');
@@ -275,6 +278,30 @@ export function CanvasOverlay({
         onSelectAnnotation(id);
         return;
       }
+
+      if (annSubTool === 'note') {
+        const id = crypto.randomUUID();
+        onAddAnnotation({
+          id,
+          pageIndex,
+          layerId: activeLayer.id,
+          kind: 'note',
+          x: pt.x,
+          y: pt.y,
+          text: activeTextValue.trim() || '便利貼註解',
+          color: '#F59E0B',
+          status: 'open',
+          replies: [],
+        });
+        onSelectAnnotation(id);
+        return;
+      }
+
+      if (annSubTool === 'pen') {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setPenDraft([pt]);
+        return;
+      }
     }
 
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -340,6 +367,17 @@ export function CanvasOverlay({
       }
     }
 
+    if (penDraft.length > 0) {
+      setPenDraft((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && Math.hypot(pt.x - last.x, pt.y - last.y) < 0.002) {
+          return prev;
+        }
+        return [...prev, pt];
+      });
+      return;
+    }
+
     if (dragStart) {
       setDragCurrent(pt);
     }
@@ -350,6 +388,31 @@ export function CanvasOverlay({
       setInteraction(null);
       return;
     }
+
+    if (penDraft.length >= 2) {
+      const id = crypto.randomUUID();
+      let minX = 1;
+      let minY = 1;
+      for (const p of penDraft) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+      }
+      onAddAnnotation({
+        id,
+        pageIndex,
+        layerId: activeLayer.id,
+        kind: 'pen',
+        x: minX,
+        y: minY,
+        points: penDraft,
+        color: activeAnnotationColor,
+        strokeWidth: activeStrokeWidth,
+      });
+      onSelectAnnotation(id);
+      setPenDraft([]);
+      return;
+    }
+    setPenDraft([]);
 
     if (!dragStart || !dragCurrent) return;
 
@@ -382,12 +445,15 @@ export function CanvasOverlay({
           strokeWidth: activeStrokeWidth,
         });
         onSelectAnnotation(id);
-      } else if (annSubTool === 'highlight' || annSubTool === 'cloud') {
+      } else if (annSubTool === 'highlight' || annSubTool === 'cloud' || annSubTool === 'link') {
         const id = crypto.randomUUID();
         const x = Math.min(dragStart.x, dragCurrent.x);
         const y = Math.min(dragStart.y, dragCurrent.y);
         const w = Math.abs(dx);
-        const h = Math.max(annSubTool === 'highlight' ? 0.016 : 0.02, Math.abs(dy));
+        const h = Math.max(
+          annSubTool === 'highlight' ? 0.016 : annSubTool === 'link' ? 0.022 : 0.02,
+          Math.abs(dy)
+        );
         onAddAnnotation({
           id,
           pageIndex,
@@ -397,9 +463,10 @@ export function CanvasOverlay({
           y,
           w,
           h,
-          color: activeAnnotationColor,
+          color: annSubTool === 'link' ? '#2563EB' : activeAnnotationColor,
           opacity: annSubTool === 'highlight' ? activeHighlightOpacity : undefined,
           strokeWidth: annSubTool === 'cloud' ? activeStrokeWidth : undefined,
+          linkUrl: annSubTool === 'link' ? 'https://' : undefined,
         });
         onSelectAnnotation(id);
       }
@@ -584,8 +651,50 @@ export function CanvasOverlay({
               />
             );
           }
+          if (ann.kind === 'pen' && ann.points && ann.points.length >= 2) {
+            return (
+              <polyline
+                key={ann.id}
+                points={ann.points.map((p) => `${p.x * 1000},${p.y * 1000}`).join(' ')}
+                fill="none"
+                stroke={ann.color}
+                strokeOpacity={layerOp}
+                strokeWidth={sw}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            );
+          }
+          if (ann.kind === 'link') {
+            return (
+              <rect
+                key={ann.id}
+                x={ann.x * 1000}
+                y={ann.y * 1000}
+                width={(ann.w ?? 0.18) * 1000}
+                height={(ann.h ?? 0.04) * 1000}
+                fill={ann.color || '#2563EB'}
+                fillOpacity={0.12 * layerOp}
+                stroke={ann.color || '#2563EB'}
+                strokeWidth={2}
+                strokeDasharray="6 3"
+              />
+            );
+          }
           return null;
         })}
+
+        {/* Active Freehand Pen Preview */}
+        {penDraft.length >= 2 && (
+          <polyline
+            points={penDraft.map((p) => `${p.x * 1000},${p.y * 1000}`).join(' ')}
+            fill="none"
+            stroke={activeAnnotationColor}
+            strokeWidth={activeStrokeWidth * 1.4}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )}
 
         {/* Saved Redaction Boxes */}
         {pageRedactions.map((box) => (
@@ -635,6 +744,18 @@ export function CanvasOverlay({
                 height={Math.abs(dragCurrent.y - dragStart.y) * 1000}
                 fill={activeAnnotationColor}
                 fillOpacity={activeHighlightOpacity}
+              />
+            )}
+            {mode === 'annotate' && annSubTool === 'link' && (
+              <rect
+                x={Math.min(dragStart.x, dragCurrent.x) * 1000}
+                y={Math.min(dragStart.y, dragCurrent.y) * 1000}
+                width={Math.abs(dragCurrent.x - dragStart.x) * 1000}
+                height={Math.abs(dragCurrent.y - dragStart.y) * 1000}
+                fill="rgba(37,99,235,0.12)"
+                stroke="#2563EB"
+                strokeWidth={2}
+                strokeDasharray="6 4"
               />
             )}
             {mode === 'annotate' && annSubTool === 'cloud' && (
@@ -704,54 +825,161 @@ export function CanvasOverlay({
         )}
       </svg>
 
-      {/* Interactive Hit Areas for Highlight, Cloud, and Arrow in Annotate Mode */}
-      {mode === 'annotate' &&
-        pageAnnotations.map((ann) => {
-          const locked = isLayerLocked(ann);
-          if (ann.kind === 'highlight' || ann.kind === 'cloud') {
-            return (
-              <div
-                key={`hit-${ann.id}`}
-                onPointerDown={(e) => beginMove(e, ann)}
-                style={{
-                  left: `${ann.x * 100}%`,
-                  top: `${ann.y * 100}%`,
-                  width: `${(ann.w ?? 0.2) * 100}%`,
-                  height: `${(ann.h ?? (ann.kind === 'highlight' ? 0.04 : 0.1)) * 100}%`,
-                }}
-                className={`absolute ${
-                  locked ? 'pointer-events-none' : 'cursor-move pointer-events-auto'
-                }`}
-              />
-            );
+      {/* Interactive Hit Areas for Highlight, Cloud, Link, Note, and Arrow in Annotate Mode */}
+      {pageAnnotations.map((ann) => {
+        const locked = isLayerLocked(ann);
+        if (ann.kind === 'link') {
+          const targetLabel = ann.targetPage
+            ? `跳至 P.${ann.targetPage}`
+            : ann.linkUrl || '超連結';
+          return (
+            <div
+              key={`hit-link-${ann.id}`}
+              onPointerDown={(e) => {
+                if (mode === 'annotate' && !locked) {
+                  beginMove(e, ann);
+                }
+              }}
+              onClick={(e) => {
+                if (mode !== 'annotate') {
+                  e.stopPropagation();
+                  if (ann.targetPage && onJumpToPage) {
+                    onJumpToPage(ann.targetPage - 1);
+                  } else if (ann.linkUrl && /^https?:\/\//i.test(ann.linkUrl)) {
+                    window.open(ann.linkUrl, '_blank', 'noopener,noreferrer');
+                  }
+                }
+              }}
+              title={targetLabel}
+              style={{
+                left: `${ann.x * 100}%`,
+                top: `${ann.y * 100}%`,
+                width: `${(ann.w ?? 0.18) * 100}%`,
+                height: `${(ann.h ?? 0.04) * 100}%`,
+              }}
+              className={`absolute flex items-end justify-end p-0.5 ${
+                mode === 'annotate' && !locked
+                  ? 'cursor-move pointer-events-auto'
+                  : 'cursor-pointer pointer-events-auto'
+              }`}
+            >
+              <span className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded-[2px] bg-blue-600/85 text-white text-[9px] leading-none pointer-events-none">
+                <ExternalLink className="h-2.5 w-2.5" />
+                {ann.targetPage ? `P.${ann.targetPage}` : 'URL'}
+              </span>
+            </div>
+          );
+        }
+
+        if (ann.kind === 'note') {
+          const isResolved = ann.status === 'resolved';
+          return (
+            <button
+              key={`note-${ann.id}`}
+              type="button"
+              onPointerDown={(e) => {
+                if (mode === 'annotate' && !locked) {
+                  beginMove(e, ann);
+                } else {
+                  e.stopPropagation();
+                  onSelectAnnotation(ann.id);
+                }
+              }}
+              title={`${ann.text || '便利貼'}${ann.replies?.length ? ` (${ann.replies.length} 則回覆)` : ''}`}
+              style={{
+                left: `${ann.x * 100}%`,
+                top: `${ann.y * 100}%`,
+              }}
+              className={`absolute -translate-x-1/2 -translate-y-1/2 h-6 w-6 rounded-md shadow-md border border-white flex items-center justify-center pointer-events-auto ${
+                isResolved ? 'bg-emerald-500 text-white' : 'bg-amber-400 text-[#1F2937]'
+              } ${mode === 'annotate' && !locked ? 'cursor-move' : 'cursor-pointer'}`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              {ann.replies && ann.replies.length > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 h-3.5 min-w-3.5 px-0.5 rounded-full bg-[#C81432] text-white text-[8px] font-bold flex items-center justify-center">
+                  {ann.replies.length}
+                </span>
+              )}
+            </button>
+          );
+        }
+
+        if (mode !== 'annotate') return null;
+
+        if (ann.kind === 'highlight' || ann.kind === 'cloud') {
+          return (
+            <div
+              key={`hit-${ann.id}`}
+              onPointerDown={(e) => beginMove(e, ann)}
+              style={{
+                left: `${ann.x * 100}%`,
+                top: `${ann.y * 100}%`,
+                width: `${(ann.w ?? 0.2) * 100}%`,
+                height: `${(ann.h ?? (ann.kind === 'highlight' ? 0.04 : 0.1)) * 100}%`,
+              }}
+              className={`absolute ${
+                locked ? 'pointer-events-none' : 'cursor-move pointer-events-auto'
+              }`}
+            />
+          );
+        }
+        if (ann.kind === 'pen' && ann.points && ann.points.length >= 2) {
+          let minX = 1;
+          let minY = 1;
+          let maxX = 0;
+          let maxY = 0;
+          for (const p of ann.points) {
+            if (p.x < minX) minX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y > maxY) maxY = p.y;
           }
-          if (ann.kind === 'arrow') {
-            const x1 = ann.x;
-            const y1 = ann.y;
-            const x2 = ann.x2 ?? ann.x + 0.1;
-            const y2 = ann.y2 ?? ann.y;
-            const left = Math.min(x1, x2);
-            const top = Math.min(y1, y2);
-            const width = Math.max(0.025, Math.abs(x2 - x1));
-            const height = Math.max(0.025, Math.abs(y2 - y1));
-            return (
-              <div
-                key={`hit-${ann.id}`}
-                onPointerDown={(e) => beginMove(e, ann)}
-                style={{
-                  left: `${left * 100}%`,
-                  top: `${top * 100}%`,
-                  width: `${width * 100}%`,
-                  height: `${height * 100}%`,
-                }}
-                className={`absolute ${
-                  locked ? 'pointer-events-none' : 'cursor-move pointer-events-auto'
-                }`}
-              />
-            );
-          }
-          return null;
-        })}
+          return (
+            <div
+              key={`hit-${ann.id}`}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onSelectAnnotation(ann.id);
+              }}
+              style={{
+                left: `${minX * 100}%`,
+                top: `${minY * 100}%`,
+                width: `${Math.max(0.03, maxX - minX) * 100}%`,
+                height: `${Math.max(0.03, maxY - minY) * 100}%`,
+              }}
+              className={`absolute ${
+                locked ? 'pointer-events-none' : 'cursor-pointer pointer-events-auto'
+              }`}
+            />
+          );
+        }
+        if (ann.kind === 'arrow') {
+          const x1 = ann.x;
+          const y1 = ann.y;
+          const x2 = ann.x2 ?? ann.x + 0.1;
+          const y2 = ann.y2 ?? ann.y;
+          const left = Math.min(x1, x2);
+          const top = Math.min(y1, y2);
+          const width = Math.max(0.025, Math.abs(x2 - x1));
+          const height = Math.max(0.025, Math.abs(y2 - y1));
+          return (
+            <div
+              key={`hit-${ann.id}`}
+              onPointerDown={(e) => beginMove(e, ann)}
+              style={{
+                left: `${left * 100}%`,
+                top: `${top * 100}%`,
+                width: `${width * 100}%`,
+                height: `${height * 100}%`,
+              }}
+              className={`absolute ${
+                locked ? 'pointer-events-none' : 'cursor-move pointer-events-auto'
+              }`}
+            />
+          );
+        }
+        return null;
+      })}
 
       {/* Placed Signatures */}
       {pageSignatures.map((sig) => (
@@ -918,6 +1146,23 @@ export function CanvasOverlay({
                 <X className="h-3 w-3" />
               </button>
             </>
+          ) : selectedAnn.kind === 'note' || selectedAnn.kind === 'pen' ? (
+            <button
+              type="button"
+              title="刪除標註"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteAnnotation(selectedAnn.id);
+              }}
+              style={{
+                left: `${selectedAnn.x * 100}%`,
+                top: `${selectedAnn.y * 100}%`,
+              }}
+              className="absolute translate-x-3 -translate-y-6 h-5 w-5 rounded-full bg-[#1F2937] text-white flex items-center justify-center shadow hover:bg-rose-600 cursor-pointer pointer-events-auto z-20"
+            >
+              <X className="h-3 w-3" />
+            </button>
           ) : selectedAnn.kind === 'stamp' ? (
             <div
               style={{

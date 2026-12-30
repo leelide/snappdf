@@ -5,6 +5,9 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   base: './',
+  optimizeDeps: {
+    exclude: ['mupdf'],
+  },
   plugins: [
     react(),
     tailwindcss(),

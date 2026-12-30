@@ -5,15 +5,19 @@ import {
   ArrowDownCircle,
   ArrowUp,
   ArrowUpCircle,
+  Bookmark,
   Check,
+  CheckSquare,
   ChevronDown,
+  Copy,
   Crop,
   Download,
-  Eye,
   EyeOff,
   FileDiff,
   FileImage,
+  FilePlus2,
   FileText,
+  FileUp,
   FolderOpen,
   Hand,
   Hash,
@@ -21,7 +25,6 @@ import {
   Image as ImageIcon,
   Languages,
   Layers,
-  LayoutGrid,
   Loader2,
   Lock,
   Maximize2,
@@ -46,6 +49,7 @@ import {
   Smartphone,
   Stamp,
   Trash2,
+  Type,
   Undo2,
   Unlock,
   X,
@@ -60,11 +64,20 @@ import {
 import { compressWithGhostscript } from './lib/smartCompress';
 import { compressWithRaster } from './lib/rasterCompress';
 import {
+  createDemoSamplePdfFile,
   exportOrganizedPdf,
   loadPdfPagesForOrganize,
   type OrganizedPageItem,
   type SourcePdfEntry,
 } from './lib/pdfOrganize';
+import {
+  deletePdfPageBytes,
+  extractPdfPagesToBlob,
+  insertBlankPdfPageBytes,
+  mergePdfFilesIntoBytes,
+  reorderPdfPageBytes,
+  rotatePdfPageBytes,
+} from './lib/pdfDirectPageOps';
 import {
   applyWatermarkAndPageNumbers,
   type PageNumberPosition,
@@ -113,10 +126,23 @@ import {
 } from './lib/pdfSignAndRedact';
 import {
   exportPagesTextToDocx,
+  exportSearchableOcrPdf,
   runLocalOcrOnPdf,
   type OcrLanguage,
   type OcrPageResult,
 } from './lib/pdfOcrAndExport';
+import {
+  exportFormPdf,
+  extractPdfFormFields,
+  type FormFieldKind,
+  type PdfFormFieldItem,
+} from './lib/pdfForms';
+import {
+  exportNativeEditedPdf,
+  extractNativeEditablePage,
+  type NativeImageBlockItem,
+  type NativeTextBlockItem,
+} from './lib/pdfNativeEdit';
 import {
   clearTranslationCache,
   exportBilingualToDocx,
@@ -134,7 +160,12 @@ import {
   type AnnotateSubTool,
   type TextAnnotationDefaults,
 } from './components/CanvasOverlay';
+import { FormInspector } from './components/FormInspector';
+import { FormPageOverlay } from './components/FormPageOverlay';
 import { LayersPanel } from './components/LayersPanel';
+import { NativeEditInspector } from './components/NativeEditInspector';
+import { NativeEditOverlay } from './components/NativeEditOverlay';
+import { OrganizeGridCanvas } from './components/OrganizeGridCanvas';
 import { PdfTextLayerOverlay } from './components/PdfTextLayerOverlay';
 import { SignaturePadModal } from './components/SignaturePadModal';
 import {
@@ -164,6 +195,8 @@ type EditorTool =
   | 'measure'
   | 'compare'
   | 'sign'
+  | 'forms'
+  | 'edit-content'
   | 'redact'
   | 'protect'
   | 'translate'
@@ -188,6 +221,8 @@ const TOOL_GROUPS: Array<{
   {
     title: '編輯與安全防護',
     items: [
+      { id: 'edit-content', label: '編輯原文字/圖片', desc: '直接修改 PDF 既有文字與替換圖片', icon: Type },
+      { id: 'forms', label: '表單填寫/建立', desc: '填寫 AcroForm 欄位或新增輸入欄', icon: CheckSquare },
       { id: 'sign', label: '手寫電子簽名', desc: '觸控/滑鼠手寫簽名或上傳簽名檔蓋印', icon: PenLine },
       { id: 'redact', label: '個資塗黑遮罩', desc: '徹底塗黑敏感文字與金額防止複製', icon: EyeOff },
       { id: 'protect', label: '密碼加密 / 解密', desc: '設定 128-bit 開啟密碼或解除保護', icon: Lock },
@@ -198,14 +233,14 @@ const TOOL_GROUPS: Array<{
   {
     title: '頁面組織',
     items: [
-      { id: 'organize', label: '合併與拆分', desc: '拖曳調序、旋轉、刪除、依頁數拆分', icon: Layers },
+      { id: 'organize', label: '合併與拆分', desc: '拖曳調序、旋轉、刪除、空白頁與拆分', icon: Layers },
       { id: 'crop', label: '裁切白邊', desc: '設定上下左右公釐裁切 CropBox', icon: Crop },
     ],
   },
   {
     title: '審閱與圖面測量',
     items: [
-      { id: 'annotate', label: '審閱標註', desc: '雲朵框、箭頭、螢光筆、文字與圖章', icon: PenTool },
+      { id: 'annotate', label: '審閱標註', desc: '畫筆、便利貼、超連結、雲朵框與圖章', icon: PenTool },
       { id: 'measure', label: '比例尺測量', desc: '1:50 / 1:100 圖面距離、周長與面積', icon: Ruler },
       { id: 'compare', label: '版本比較', desc: '兩版 PDF 像素差異高亮比對', icon: FileDiff },
     ],
@@ -247,7 +282,9 @@ const TOOL_RIBBON: Array<{
   icon: typeof Minimize2;
 }> = [
   { id: 'compress', label: '壓縮 PDF', icon: Minimize2 },
-  { id: 'organize', label: '合併與拆分', icon: Layers },
+  { id: 'organize', label: '頁面編輯/合併', icon: Layers },
+  { id: 'edit-content', label: '編輯原文字/圖片', icon: Type },
+  { id: 'forms', label: '表單填寫/建立', icon: CheckSquare },
   { id: 'crop', label: '裁切白邊', icon: Crop },
   { id: 'watermark', label: '浮水印 / 頁首尾', icon: Stamp },
   { id: 'bates', label: '貝氏編號', icon: Hash },
@@ -280,9 +317,7 @@ const BG_TINTS = [
 const STAMP_LABELS = ['已核准 APPROVED', '機密 CONFIDENTIAL', '草稿 DRAFT', '需修訂 REVISED'];
 
 export function App() {
-  const [topView, setTopView] = useState<TopView>(() =>
-    typeof window !== 'undefined' && window.innerWidth < 1024 ? 'tools' : 'document'
-  );
+  const [topView, setTopView] = useState<TopView>('document');
   const [openMenu, setOpenMenu] = useState<OpenMenuId>(null);
   const [recentFiles, setRecentFiles] = useState<File[]>([]);
   const [showPropertiesModal, setShowPropertiesModal] = useState(false);
@@ -290,9 +325,14 @@ export function App() {
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [activeTool, setActiveTool] = useState<EditorTool>('compress');
   const [isToolPickerOpen, setIsToolPickerOpen] = useState(false);
-  const [mobilePane, setMobilePane] = useState<MobilePane>('canvas');
-  const [showLeftPane, setShowLeftPane] = useState(true);
-  const [showRightPane, setShowRightPane] = useState(true);
+  const [isTopToolMenuOpen, setIsTopToolMenuOpen] = useState(false);
+  const [, setMobilePane] = useState<MobilePane>('canvas');
+  const [showLeftPane, setShowLeftPane] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [showRightPane, setShowRightPane] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [zoom, setZoom] = useState(100);
   const [viewRotation, setViewRotation] = useState(0);
   const [canvasToolMode, setCanvasToolMode] = useState<'select' | 'hand'>('select');
@@ -447,8 +487,39 @@ export function App() {
   const [ocrLang, setOcrLang] = useState<OcrLanguage>('chi_tra+eng');
   const [ocrResults, setOcrResults] = useState<OcrPageResult[]>([]);
   const [isRunningOcr, setIsRunningOcr] = useState(false);
+  const [isExportingOcrPdf, setIsExportingOcrPdf] = useState(false);
   const [ocrStatusText, setOcrStatusText] = useState('');
   const [ocrProgressPct, setOcrProgressPct] = useState(0);
+
+  // AcroForm interactive form state
+  const [formFields, setFormFields] = useState<PdfFormFieldItem[]>([]);
+  const [isLoadingForms, setIsLoadingForms] = useState(false);
+  const [isExportingForm, setIsExportingForm] = useState(false);
+  const [formCreateKind, setFormCreateKind] = useState<FormFieldKind | null>(null);
+  const [selectedFormFieldId, setSelectedFormFieldId] = useState<string | null>(null);
+  const [flattenFormOnExport, setFlattenFormOnExport] = useState(false);
+
+  // Native PDF text & image editing state (MuPDF)
+  const [nativeTextBlocks, setNativeTextBlocks] = useState<NativeTextBlockItem[]>([]);
+  const [nativeImageBlocks, setNativeImageBlocks] = useState<NativeImageBlockItem[]>([]);
+  const [selectedNativeId, setSelectedNativeId] = useState<string | null>(null);
+  const [nativeInsertMode, setNativeInsertMode] = useState<'select' | 'add-text' | 'add-image'>('select');
+  const [isScanningNative, setIsScanningNative] = useState(false);
+  const [isExportingNative, setIsExportingNative] = useState(false);
+  const [nativeExportProgress, setNativeExportProgress] = useState('');
+  const scannedNativePagesRef = useRef<Set<number>>(new Set());
+  const nativeNewImgInputRef = useRef<HTMLInputElement>(null);
+  const pendingNewImagePosRef = useRef<{ pageIndex: number; x: number; y: number } | null>(null);
+
+  // Note reply input draft
+  const [noteReplyDraft, setNoteReplyDraft] = useState('');
+
+  // Inline page editing (directly inside thumbnail sidebar & page preview without switching tools)
+  const [sidebarDragIndex, setSidebarDragIndex] = useState<number | null>(null);
+  const [sidebarDropIndex, setSidebarDropIndex] = useState<number | null>(null);
+  const [selectedThumbPages, setSelectedThumbPages] = useState<Set<number>>(() => new Set());
+  const [pdfPageUndoStack, setPdfPageUndoStack] = useState<Uint8Array[]>([]);
+  const [isMutatingPages, setIsMutatingPages] = useState(false);
 
   // Translation state
   const [sourceLang, setSourceLang] = useState<string>('auto');
@@ -501,6 +572,7 @@ export function App() {
 
   const openPdfInputRef = useRef<HTMLInputElement>(null);
   const mergePdfInputRef = useRef<HTMLInputElement>(null);
+  const inlineMergeInputRef = useRef<HTMLInputElement>(null);
   const batesInputRef = useRef<HTMLInputElement>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
   const compareInputRef = useRef<HTMLInputElement>(null);
@@ -555,6 +627,15 @@ export function App() {
     setPlacedSignatures([]);
     setRedactions([]);
     setOcrResults([]);
+    setFormFields([]);
+    setFormCreateKind(null);
+    setSelectedFormFieldId(null);
+    setNativeTextBlocks([]);
+    setNativeImageBlocks([]);
+    setSelectedNativeId(null);
+    scannedNativePagesRef.current = new Set();
+    setSelectedThumbPages(new Set());
+    setPdfPageUndoStack([]);
     setTranslations({});
     setTranslateApiError(null);
     setSelectionTranslateState(null);
@@ -707,6 +788,15 @@ export function App() {
     translateAbortRef.current?.abort();
     selectionTranslateAbortRef.current?.abort();
     setOcrResults([]);
+    setFormFields([]);
+    setFormCreateKind(null);
+    setSelectedFormFieldId(null);
+    setNativeTextBlocks([]);
+    setNativeImageBlocks([]);
+    setSelectedNativeId(null);
+    scannedNativePagesRef.current = new Set();
+    setSelectedThumbPages(new Set());
+    setPdfPageUndoStack([]);
     setTranslations({});
     setTranslateApiError(null);
     setSelectionTranslateState(null);
@@ -1017,6 +1107,24 @@ export function App() {
       triggerDownload(blob, `${base}${onlySelected ? '_split' : '_edited'}.pdf`);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : '匯出失敗');
+    } finally {
+      setIsExportingOrg(false);
+    }
+  };
+
+  const handleApplyOrganizedToCurrentDoc = async () => {
+    if (orgPages.length === 0) return;
+    setIsExportingOrg(true);
+    setGlobalError(null);
+    try {
+      const blob = await exportOrganizedPdf(orgSources, orgPages);
+      const baseName = activeFile?.name || 'edited.pdf';
+      const newFile = new File([await blob.arrayBuffer()], baseName, {
+        type: 'application/pdf',
+      });
+      await openPdfDocument(newFile);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : '套用頁面編輯失敗');
     } finally {
       setIsExportingOrg(false);
     }
@@ -1340,6 +1448,257 @@ export function App() {
       setGlobalError(err instanceof Error ? err.message : 'OCR 辨識失敗');
     } finally {
       setIsRunningOcr(false);
+    }
+  };
+
+  const handleExportSearchableOcrPdf = async (applyToDoc: boolean) => {
+    if (!activeFile) return;
+    setIsExportingOcrPdf(true);
+    setGlobalError(null);
+    try {
+      let pagesToEmbed = ocrResults;
+      if (pagesToEmbed.length === 0) {
+        setIsRunningOcr(true);
+        pagesToEmbed = await runLocalOcrOnPdf(activeFile, ocrLang, (status, pct) => {
+          setOcrStatusText(status);
+          setOcrProgressPct(pct);
+        });
+        setOcrResults(pagesToEmbed);
+        setIsRunningOcr(false);
+      }
+
+      const blob = await exportSearchableOcrPdf(activeFile, pagesToEmbed, (status, pct) => {
+        setOcrStatusText(status);
+        setOcrProgressPct(pct);
+      });
+
+      if (applyToDoc) {
+        const ocrFile = new File([await blob.arrayBuffer()], activeFile.name, {
+          type: 'application/pdf',
+        });
+        await openPdfDocument(ocrFile);
+      } else {
+        const base = activeFile.name.replace(/\.pdf$/i, '');
+        triggerDownload(blob, `${base}_ocr.pdf`);
+      }
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : '建立可搜尋 PDF 失敗');
+    } finally {
+      setIsRunningOcr(false);
+      setIsExportingOcrPdf(false);
+    }
+  };
+
+  // --- AcroForm Handlers ---
+  const handleScanFormFields = useCallback(async () => {
+    if (!activeFile) return;
+    setIsLoadingForms(true);
+    setGlobalError(null);
+    try {
+      const detected = await extractPdfFormFields(activeFile);
+      setFormFields(detected);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : '掃描表單欄位失敗');
+    } finally {
+      setIsLoadingForms(false);
+    }
+  }, [activeFile]);
+
+  useEffect(() => {
+    if (activeTool === 'forms' && activeFile && formFields.length === 0 && !isLoadingForms) {
+      let cancelled = false;
+      void Promise.resolve().then(() => {
+        if (!cancelled) void handleScanFormFields();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [activeTool, activeFile, formFields.length, isLoadingForms, handleScanFormFields]);
+
+  const handleCreateFormFieldAt = (
+    pageIndex: number,
+    nx: number,
+    ny: number,
+    kind: FormFieldKind
+  ) => {
+    const id = `new-form-${crypto.randomUUID()}`;
+    const count = formFields.length + 1;
+    const item: PdfFormFieldItem = {
+      id,
+      name: kind === 'checkbox' ? `check_${count}` : kind === 'dropdown' ? `select_${count}` : `field_${count}`,
+      kind,
+      pageIndex,
+      x: nx,
+      y: ny,
+      w: kind === 'checkbox' ? 0.035 : 0.22,
+      h: kind === 'checkbox' ? 0.028 : 0.038,
+      value: kind === 'checkbox' ? false : '',
+      options: kind === 'dropdown' ? ['Option A', 'Option B', 'Option C'] : undefined,
+      isNew: true,
+    };
+    setFormFields((prev) => [...prev, item]);
+    setSelectedFormFieldId(id);
+    setFormCreateKind(null);
+  };
+
+  const handleExportForm = async (applyToDoc: boolean) => {
+    if (!activeFile) return;
+    setIsExportingForm(true);
+    setGlobalError(null);
+    try {
+      const blob = await exportFormPdf(activeFile, formFields, flattenFormOnExport);
+      if (applyToDoc) {
+        const nextFile = new File([await blob.arrayBuffer()], activeFile.name, {
+          type: 'application/pdf',
+        });
+        await openPdfDocument(nextFile);
+      } else {
+        const base = activeFile.name.replace(/\.pdf$/i, '');
+        triggerDownload(blob, `${base}_form.pdf`);
+      }
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : '匯出表單 PDF 失敗');
+    } finally {
+      setIsExportingForm(false);
+    }
+  };
+
+  // --- Native Content Editing Handlers (MuPDF) ---
+  const handleScanNativePage = useCallback(
+    async (pageIdx: number, force = false) => {
+      if (!activeFile) return;
+      if (!force && scannedNativePagesRef.current.has(pageIdx)) return;
+      setIsScanningNative(true);
+      setGlobalError(null);
+      try {
+        const { textBlocks, imageBlocks } = await extractNativeEditablePage(activeFile, pageIdx);
+        scannedNativePagesRef.current.add(pageIdx);
+        setNativeTextBlocks((prev) => [
+          ...prev.filter((t) => t.pageIndex !== pageIdx || t.isNew),
+          ...textBlocks,
+        ]);
+        setNativeImageBlocks((prev) => [
+          ...prev.filter((im) => im.pageIndex !== pageIdx || im.isNew),
+          ...imageBlocks,
+        ]);
+      } catch (err) {
+        setGlobalError(err instanceof Error ? err.message : '掃描原頁文字/圖片失敗');
+      } finally {
+        setIsScanningNative(false);
+      }
+    },
+    [activeFile]
+  );
+
+  useEffect(() => {
+    if (activeTool === 'edit-content' && activeFile && docPages.length > 0) {
+      let cancelled = false;
+      void Promise.resolve().then(() => {
+        if (!cancelled) void handleScanNativePage(activePageIndex);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [activeTool, activeFile, docPages.length, activePageIndex, handleScanNativePage]);
+
+  const handleAddNewNativeTextAt = (pageIndex: number, nx: number, ny: number) => {
+    const id = `nat-new-txt-${crypto.randomUUID()}`;
+    setNativeTextBlocks((prev) => [
+      ...prev,
+      {
+        id,
+        pageIndex,
+        x: nx,
+        y: ny,
+        w: 0.28,
+        h: 0.05,
+        originalText: '',
+        editedText: '新增文字內容',
+        fontSize: 13,
+        colorHex: '#111827',
+        deleted: false,
+        isNew: true,
+      },
+    ]);
+    setSelectedNativeId(id);
+    setNativeInsertMode('select');
+  };
+
+  const handleReplaceNativeImage = async (id: string, imgFile: File) => {
+    const bytes = new Uint8Array(await imgFile.arrayBuffer());
+    const previewUrl = URL.createObjectURL(imgFile);
+    setNativeImageBlocks((prev) =>
+      prev.map((im) =>
+        im.id === id
+          ? {
+              ...im,
+              replacementBytes: bytes,
+              replacementPreviewUrl: previewUrl,
+              replacementName: imgFile.name,
+              deleted: false,
+            }
+          : im
+      )
+    );
+  };
+
+  const handleInsertNewNativeImage = async (imgFile: File) => {
+    const pos = pendingNewImagePosRef.current;
+    pendingNewImagePosRef.current = null;
+    if (!pos) return;
+    const bytes = new Uint8Array(await imgFile.arrayBuffer());
+    const previewUrl = URL.createObjectURL(imgFile);
+    const id = `nat-new-img-${crypto.randomUUID()}`;
+    setNativeImageBlocks((prev) => [
+      ...prev,
+      {
+        id,
+        pageIndex: pos.pageIndex,
+        x: pos.x,
+        y: pos.y,
+        w: 0.28,
+        h: 0.2,
+        pixelWidth: 0,
+        pixelHeight: 0,
+        replacementBytes: bytes,
+        replacementPreviewUrl: previewUrl,
+        replacementName: imgFile.name,
+        deleted: false,
+        isNew: true,
+      },
+    ]);
+    setSelectedNativeId(id);
+    setNativeInsertMode('select');
+  };
+
+  const handleExportNativeEdited = async (applyToDoc: boolean) => {
+    if (!activeFile) return;
+    setIsExportingNative(true);
+    setNativeExportProgress('正在準備寫入...');
+    setGlobalError(null);
+    try {
+      const blob = await exportNativeEditedPdf(
+        activeFile,
+        nativeTextBlocks,
+        nativeImageBlocks,
+        (msg) => setNativeExportProgress(msg)
+      );
+      if (applyToDoc) {
+        const nextFile = new File([await blob.arrayBuffer()], activeFile.name, {
+          type: 'application/pdf',
+        });
+        await openPdfDocument(nextFile);
+      } else {
+        const base = activeFile.name.replace(/\.pdf$/i, '');
+        triggerDownload(blob, `${base}_content_edited.pdf`);
+      }
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : '寫入原頁內容失敗');
+    } finally {
+      setIsExportingNative(false);
+      setNativeExportProgress('');
     }
   };
 
@@ -1779,6 +2138,103 @@ export function App() {
     [activeFile, docPages, getPageSourceParagraphs, getParagraphTranslation, targetLang]
   );
 
+  const reloadMutatedPdfInPlace = useCallback(
+    async (newBytes: Uint8Array, nextActiveIndex?: number, skipUndo = false) => {
+      if (!activeFile) return;
+      const prevBytes = activeFileBytesRef.current;
+      if (!skipUndo && prevBytes) {
+        setPdfPageUndoStack((u) => [...u.slice(-14), prevBytes]);
+      }
+
+      if (activeLoadingTaskRef.current) {
+        void activeLoadingTaskRef.current.destroy();
+        activeLoadingTaskRef.current = null;
+      }
+
+      const nextFile = new File([newBytes.slice().buffer], activeFile.name, {
+        type: 'application/pdf',
+      });
+      const session = await openPdfDocumentFast(nextFile);
+      activeLoadingTaskRef.current = session.loadingTask;
+      activeFileBytesRef.current = session.rawBytes;
+      setActiveFile(nextFile);
+      setActivePdfDoc(session.pdfDoc);
+      setDocPages(session.pages);
+      setOrgPages([]);
+      setOrgSources(new Map());
+      setFormFields([]);
+      setNativeTextBlocks([]);
+      setNativeImageBlocks([]);
+      scannedNativePagesRef.current = new Set();
+      setSelectedThumbPages(new Set());
+      setActivePageIndex((prev) => {
+        const target = nextActiveIndex !== undefined ? nextActiveIndex : prev;
+        return Math.min(Math.max(0, session.pages.length - 1), Math.max(0, target));
+      });
+    },
+    [activeFile]
+  );
+
+  const runDirectPageMutation = useCallback(
+    async (
+      mutate: (bytes: Uint8Array) => Promise<Uint8Array>,
+      nextActiveIndex?: number
+    ) => {
+      const bytes = activeFileBytesRef.current;
+      if (!bytes || isMutatingPages) return;
+      setIsMutatingPages(true);
+      setGlobalError(null);
+      try {
+        const nextBytes = await mutate(bytes);
+        await reloadMutatedPdfInPlace(nextBytes, nextActiveIndex);
+      } catch (err) {
+        setGlobalError(err instanceof Error ? err.message : '頁面編輯失敗');
+      } finally {
+        setIsMutatingPages(false);
+      }
+    },
+    [isMutatingPages, reloadMutatedPdfInPlace]
+  );
+
+  const handleUndoDirectPageMutation = useCallback(async () => {
+    if (pdfPageUndoStack.length === 0 || isMutatingPages) return;
+    const previousBytes = pdfPageUndoStack[pdfPageUndoStack.length - 1];
+    setPdfPageUndoStack((u) => u.slice(0, -1));
+    setIsMutatingPages(true);
+    setGlobalError(null);
+    try {
+      await reloadMutatedPdfInPlace(previousBytes, undefined, true);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : '復原頁面失敗');
+    } finally {
+      setIsMutatingPages(false);
+    }
+  }, [pdfPageUndoStack, isMutatingPages, reloadMutatedPdfInPlace]);
+
+  const handleInlineExtractSelected = useCallback(async () => {
+    const bytes = activeFileBytesRef.current;
+    if (!bytes || !activeFile || selectedThumbPages.size === 0) return;
+    setIsMutatingPages(true);
+    setGlobalError(null);
+    try {
+      const sortedIndices = Array.from(selectedThumbPages).sort((a, b) => a - b);
+      const blob = await extractPdfPagesToBlob(bytes, sortedIndices);
+      const base = activeFile.name.replace(/\.pdf$/i, '');
+      triggerDownload(blob, `${base}_extracted.pdf`);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : '拆分匯出失敗');
+    } finally {
+      setIsMutatingPages(false);
+    }
+  }, [activeFile, selectedThumbPages]);
+
+  const handleDownloadActivePdf = useCallback(() => {
+    const bytes = activeFileBytesRef.current;
+    if (!bytes || !activeFile) return;
+    const blob = new Blob([bytes.slice().buffer], { type: 'application/pdf' });
+    triggerDownload(blob, activeFile.name);
+  }, [activeFile]);
+
   const searchMatches = searchQuery.trim()
     ? docPages
         .map((p, idx) => ({
@@ -1822,6 +2278,35 @@ export function App() {
         className="hidden"
         onChange={(e) => {
           if (e.target.files) void handleAppendPdfToOrganize(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={inlineMergeInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files
+            ? Array.from(e.target.files).filter(
+                (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+              )
+            : [];
+          if (files.length > 0) {
+            void runDirectPageMutation((bytes) => mergePdfFilesIntoBytes(bytes, files));
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={nativeNewImgInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/jpg"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleInsertNewNativeImage(f);
           e.target.value = '';
         }}
       />
@@ -1895,59 +2380,148 @@ export function App() {
         }}
       />
 
-      {/* 0. Mobile App Top Bar (< lg) */}
-      <header className="lg:hidden h-13 shrink-0 bg-white border-b border-[#E5E7EB] px-3.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <img
-            src="./icon-192.png"
-            alt="SnapPDF"
-            className="h-7 w-7 rounded-md shrink-0 shadow-xs"
-          />
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold text-[#111827] leading-tight">
-              {activeFile ? activeFile.name : 'SnapPDF'}
+      {/* 0. Mobile App Top Bar (< lg) — Clean Icon-First Header + Mobile Quick Icon Strip */}
+      <header className="lg:hidden shrink-0 bg-white border-b border-[#E5E7EB]">
+        <div className="h-12 px-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <img
+              src="./icon-192.png"
+              alt="SnapPDF"
+              className="h-6 w-6 rounded-md shrink-0 shadow-xs"
+            />
+            <div className="min-w-0">
+              <div className="truncate text-xs font-semibold text-[#111827] leading-tight">
+                {activeFile ? activeFile.name : 'SnapPDF'}
+              </div>
+              <div className="text-[10px] text-[#C81432] font-medium leading-tight">
+                {TOOL_RIBBON.find((t) => t.id === activeTool)?.label}
+                {totalSidebarPages > 0 ? ` · ${activePageIndex + 1}/${totalSidebarPages} 頁` : ''}
+              </div>
             </div>
-            <div className="text-[10px] text-[#C81432] font-medium leading-tight">
-              {TOOL_RIBBON.find((t) => t.id === activeTool)?.label}
-              {totalSidebarPages > 0 ? ` · ${activePageIndex + 1}/${totalSidebarPages} 頁` : ''}
-            </div>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {activeFile && (
+              <>
+                <button
+                  type="button"
+                  title="下載目前 PDF"
+                  onClick={handleDownloadActivePdf}
+                  className="p-1.5 rounded-full text-[#4B5563] hover:bg-[#F1F5F9] cursor-pointer"
+                >
+                  <Save className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  title="搜尋內文"
+                  onClick={() => {
+                    setTopView('document');
+                    setIsSearchOpen((v) => !v);
+                    setTimeout(() => searchInputRef.current?.focus(), 50);
+                  }}
+                  className="p-1.5 rounded-full text-[#4B5563] hover:bg-[#F1F5F9] cursor-pointer"
+                >
+                  <Search className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  title="關閉檔案"
+                  onClick={closeActiveFile}
+                  className="p-1.5 rounded-full text-[#6B7280] hover:bg-[#F1F5F9] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              title="開啟 PDF"
+              onClick={() => openPdfInputRef.current?.click()}
+              className="brass-btn rounded-full px-2.5 py-1.5 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              開啟
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {activeFile && (
-            <>
+        {/* Mobile Pure-Icon Strip (Left Drawer Triggers + Direct In-Preview Tool Triggers) */}
+        <div className="h-10 px-2 border-t border-[#F1F5F9] bg-[#F8FAFC] flex items-center gap-1 overflow-x-auto no-scrollbar">
+          {/* Left drawer icons: Thumbnails / Bookmarks / Layers */}
+          {(
+            [
+              { id: 'pages', label: '頁面縮圖', icon: Copy },
+              { id: 'bookmarks', label: '書籤目錄', icon: Bookmark },
+              { id: 'layers', label: '圖層管理', icon: Layers },
+            ] as const
+          ).map((rail) => {
+            const Icon = rail.icon;
+            const active = topView === 'document' && showLeftPane && leftSidebarTab === rail.id;
+            return (
               <button
+                key={rail.id}
                 type="button"
-                aria-label="搜尋內文"
+                title={rail.label}
                 onClick={() => {
                   setTopView('document');
-                  setMobilePane('canvas');
-                  setIsSearchOpen((v) => !v);
-                  setTimeout(() => searchInputRef.current?.focus(), 50);
+                  if (showLeftPane && leftSidebarTab === rail.id) {
+                    setShowLeftPane(false);
+                  } else {
+                    setLeftSidebarTab(rail.id);
+                    setShowLeftPane(true);
+                    setShowRightPane(false);
+                  }
                 }}
-                className="p-2 rounded-full text-[#4B5563] hover:bg-[#F1F5F9] cursor-pointer"
+                className={`shrink-0 w-8 h-8 rounded-xs flex items-center justify-center cursor-pointer ${
+                  active
+                    ? 'bg-[#FDF2F4] text-[#C81432] border border-[#C81432]/40'
+                    : 'text-[#4B5563] hover:bg-[#E5E7EB]'
+                }`}
               >
-                <Search className="h-4.5 w-4.5" />
+                <Icon className="h-4 w-4" />
               </button>
+            );
+          })}
+
+          <div className="h-5 w-px bg-[#D1D5DB] mx-1 shrink-0" />
+
+          {/* All Tool Icons directly callable on preview */}
+          {TOOL_RIBBON.map((t) => {
+            const Icon = t.icon;
+            const isActive = topView === 'document' && activeTool === t.id;
+            const isCanvasDirectTool =
+              t.id === 'edit-content' ||
+              t.id === 'forms' ||
+              t.id === 'annotate' ||
+              t.id === 'sign' ||
+              t.id === 'redact' ||
+              t.id === 'measure';
+            return (
               <button
+                key={t.id}
                 type="button"
-                aria-label="關閉檔案"
-                onClick={closeActiveFile}
-                className="p-2 rounded-full text-[#6B7280] hover:bg-[#F1F5F9] cursor-pointer"
+                title={t.label}
+                onClick={() => {
+                  setTopView('document');
+                  setShowLeftPane(false);
+                  if (isActive) {
+                    setShowRightPane((v) => !v);
+                  } else {
+                    setActiveTool(t.id);
+                    // Canvas-direct tools keep full preview unobstructed until user taps an item or toolbar action
+                    setShowRightPane(!isCanvasDirectTool);
+                  }
+                }}
+                className={`shrink-0 w-8 h-8 rounded-xs flex items-center justify-center cursor-pointer ${
+                  isActive
+                    ? 'bg-[#C81432] text-white'
+                    : 'text-[#4B5563] hover:bg-[#E5E7EB]'
+                }`}
               >
-                <X className="h-4.5 w-4.5" />
+                <Icon className="h-4 w-4" />
               </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => openPdfInputRef.current?.click()}
-            className="brass-btn rounded-full px-3.5 py-1.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            開啟
-          </button>
+            );
+          })}
         </div>
       </header>
 
@@ -2529,7 +3103,7 @@ export function App() {
       {/* 2. Desktop Adobe Acrobat Style Primary Toolbar (lg+) */}
       <nav
         aria-label="主工具列"
-        className="hidden lg:flex h-11 shrink-0 bg-white border-b border-[#D1D5DB] px-3 items-center justify-between gap-3 overflow-x-auto"
+        className="hidden lg:flex h-11 shrink-0 bg-white border-b border-[#D1D5DB] px-3 items-center justify-between gap-3 relative z-30"
       >
         <div className="flex items-center gap-1 shrink-0 h-full">
           {(
@@ -2572,12 +3146,9 @@ export function App() {
           </button>
           <button
             type="button"
-            title="儲存 / 匯出目前結果"
+            title="下載儲存目前 PDF"
             disabled={!activeFile}
-            onClick={() => {
-              setTopView('document');
-              setMobilePane('inspector');
-            }}
+            onClick={handleDownloadActivePdf}
             className="p-1.5 rounded-xs text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827] disabled:opacity-30 cursor-pointer"
           >
             <Save className="h-4 w-4" />
@@ -2693,6 +3264,57 @@ export function App() {
           </button>
           <button
             type="button"
+            title="編輯原文字 / 圖片"
+            onClick={() => {
+              setTopView('document');
+              setActiveTool('edit-content');
+              setShowRightPane(true);
+              setMobilePane('canvas');
+            }}
+            className={`hidden sm:inline-flex p-1.5 rounded-xs cursor-pointer ${
+              topView === 'document' && activeTool === 'edit-content'
+                ? 'bg-[#FDF2F4] text-[#A80F28]'
+                : 'text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827]'
+            }`}
+          >
+            <Type className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            title="表單填寫 / 建立"
+            onClick={() => {
+              setTopView('document');
+              setActiveTool('forms');
+              setShowRightPane(true);
+              setMobilePane('canvas');
+            }}
+            className={`hidden sm:inline-flex p-1.5 rounded-xs cursor-pointer ${
+              topView === 'document' && activeTool === 'forms'
+                ? 'bg-[#FDF2F4] text-[#A80F28]'
+                : 'text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827]'
+            }`}
+          >
+            <CheckSquare className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            title="手寫電子簽名"
+            onClick={() => {
+              setTopView('document');
+              setActiveTool('sign');
+              setShowRightPane(true);
+              setMobilePane('canvas');
+            }}
+            className={`hidden sm:inline-flex p-1.5 rounded-xs cursor-pointer ${
+              topView === 'document' && activeTool === 'sign'
+                ? 'bg-[#FDF2F4] text-[#A80F28]'
+                : 'text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827]'
+            }`}
+          >
+            <PenLine className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
             title="翻譯 PDF 內容"
             onClick={() => {
               setTopView('document');
@@ -2700,14 +3322,13 @@ export function App() {
               setShowRightPane(true);
               setMobilePane('inspector');
             }}
-            className={`hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs font-medium cursor-pointer ${
+            className={`hidden sm:inline-flex p-1.5 rounded-xs cursor-pointer ${
               topView === 'document' && activeTool === 'translate'
-                ? 'bg-[#FDF2F4] border border-[#C81432]/40 text-[#A80F28]'
+                ? 'bg-[#FDF2F4] text-[#A80F28]'
                 : 'text-[#4B5563] hover:bg-[#E5E7EB] hover:text-[#111827]'
             }`}
           >
-            <Languages className="h-3.5 w-3.5 text-[#C81432]" />
-            <span>翻譯</span>
+            <Languages className="h-4 w-4" />
           </button>
           <button
             type="button"
@@ -2728,14 +3349,51 @@ export function App() {
           </button>
         </div>
 
-        <div className="hidden md:flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setTopView('tools')}
-            className="rounded-xs border border-[#CBD5E1] bg-[#F1F5F9] hover:bg-[#E2E8F0] px-2.5 py-1 text-xs text-[#A80F28] cursor-pointer"
-          >
-            目前工具：{TOOL_RIBBON.find((t) => t.id === activeTool)?.label}
-          </button>
+        {/* Right side of primary toolbar: minimal icon-only active tool switcher */}
+        <div className="hidden md:flex items-center gap-1 shrink-0 relative">
+          {(() => {
+            const activeItem = TOOL_RIBBON.find((t) => t.id === activeTool);
+            const ActiveIcon = activeItem?.icon ?? SlidersHorizontal;
+            return (
+              <button
+                type="button"
+                title={`目前工具：${activeItem?.label ?? ''}（點擊切換更多工具）`}
+                onClick={() => setIsTopToolMenuOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-xs border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#E2E8F0] px-2 py-1 text-[#A80F28] cursor-pointer"
+              >
+                <ActiveIcon className="h-4 w-4" />
+                <ChevronDown className="h-3 w-3 text-[#6B7280]" />
+              </button>
+            );
+          })()}
+
+          {isTopToolMenuOpen && (
+            <div className="absolute right-0 top-full mt-1 z-50 w-48 bg-white border border-[#CBD5E1] shadow-2xl rounded-sm py-1 max-h-[70vh] overflow-y-auto">
+              {TOOL_RIBBON.map((t) => {
+                const Icon = t.icon;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setTopView('document');
+                      setActiveTool(t.id);
+                      setShowRightPane(true);
+                      setIsTopToolMenuOpen(false);
+                    }}
+                    className={`w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 cursor-pointer ${
+                      activeTool === t.id
+                        ? 'bg-[#FDF2F4] text-[#A80F28] font-semibold'
+                        : 'text-[#374151] hover:bg-[#F1F5F9]'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 text-[#C81432]" />
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </nav>
 
@@ -2871,66 +3529,147 @@ export function App() {
       {/* VIEW C: DOCUMENT 3-PANE EDITOR */}
       {topView === 'document' && (
         <>
-      {/* 3. Main 3-Pane Adobe-Style Workspace */}
+      {/* 3. Main Workspace with Acrobat-Style Left & Right Icon Rails */}
       <div className="flex-1 min-h-0 flex relative">
-        {/* LEFT PANE: Adaptive Sidebar (Thumbnails / Bookmarks / Layers) */}
+        {/* LEFT ICON RAIL (always visible on desktop) */}
+        <div
+          aria-label="左側導覽圖標列"
+          className="hidden lg:flex w-10 shrink-0 flex-col items-center py-2 gap-1 bg-[#F3F4F6] border-r border-[#D1D5DB]"
+        >
+          {(
+            [
+              {
+                id: 'pages',
+                label: isOrganizeMode ? '頁面調序' : '頁面縮圖',
+                icon: Copy,
+                badge: totalSidebarPages,
+              },
+              {
+                id: 'bookmarks',
+                label: '書籤目錄',
+                icon: Bookmark,
+                badge: docOutline.length,
+              },
+              {
+                id: 'layers',
+                label: '圖層管理',
+                icon: Layers,
+                badge: annLayers.length + nativeLayers.length,
+              },
+            ] as const
+          ).map((rail) => {
+            const Icon = rail.icon;
+            const isActive = showLeftPane && leftSidebarTab === rail.id;
+            return (
+              <button
+                key={rail.id}
+                type="button"
+                title={`${rail.label} (${rail.badge})`}
+                onClick={() => {
+                  if (showLeftPane && leftSidebarTab === rail.id) {
+                    setShowLeftPane(false);
+                  } else {
+                    setLeftSidebarTab(rail.id);
+                    setShowLeftPane(true);
+                  }
+                }}
+                className={`relative w-8 h-8 rounded-xs flex items-center justify-center transition-colors cursor-pointer ${
+                  isActive
+                    ? 'bg-white text-[#C81432] shadow-2xs border border-[#CBD5E1]'
+                    : 'text-[#6B7280] hover:bg-[#E5E7EB] hover:text-[#111827]'
+                }`}
+              >
+                {isActive && (
+                  <span className="absolute -left-1 top-1.5 bottom-1.5 w-[2.5px] rounded-r bg-[#C81432]" />
+                )}
+                <Icon className="h-4 w-4" />
+              </button>
+            );
+          })}
+        </div>
+
+        {/* LEFT PANE: Slide-over Drawer on mobile (< lg), Docked Sidebar on desktop (lg+) */}
         {showLeftPane && (
-          <aside
-            className={`${
-              mobilePane === 'pages' ? 'flex w-full' : 'hidden'
-            } lg:flex ${
-              leftSidebarTab === 'pages' ? 'lg:w-52' : 'lg:w-72 xl:w-80'
-            } shrink-0 flex-col bg-[#F9FAFB] border-r border-[#D1D5DB] transition-[width] duration-150`}
-          >
-            <div className="h-10 shrink-0 bg-white border-b border-[#E5E7EB] grid grid-cols-3 text-[11px] font-medium">
-              {(
-                [
-                  {
-                    id: 'pages',
-                    label: isOrganizeMode ? '調序' : '縮圖',
-                    count: totalSidebarPages,
-                  },
-                  {
-                    id: 'bookmarks',
-                    label: '書籤',
-                    count: docOutline.length,
-                  },
-                  {
-                    id: 'layers',
-                    label: '圖層',
-                    count: annLayers.length + nativeLayers.length,
-                  },
-                ] as const
-              ).map((tab) => {
-                const isActive = leftSidebarTab === tab.id;
-                return (
+          <>
+            <div
+              onClick={() => setShowLeftPane(false)}
+              className="lg:hidden fixed inset-0 z-30 bg-black/35"
+            />
+            <aside
+              className={`fixed inset-y-0 left-0 z-40 w-64 shadow-2xl lg:static lg:z-auto lg:shadow-none flex ${
+                leftSidebarTab === 'pages' ? 'lg:w-48' : 'lg:w-68 xl:w-72'
+              } shrink-0 flex-col bg-[#F9FAFB] border-r border-[#D1D5DB] transition-[width] duration-150`}
+            >
+              <div className="h-9 shrink-0 bg-white border-b border-[#E5E7EB] px-3 flex items-center justify-between">
+                <span className="text-xs font-medium text-[#374151]">
+                  {leftSidebarTab === 'pages'
+                    ? isOrganizeMode
+                      ? '調序'
+                      : '頁面縮圖'
+                    : leftSidebarTab === 'bookmarks'
+                      ? '書籤'
+                      : '圖層'}
+                </span>
+                <div className="flex items-center gap-0.5">
+                  {leftSidebarTab === 'pages' && !isOrganizeMode && docPages.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        title="合併其他 PDF"
+                        disabled={isMutatingPages}
+                        onClick={() => inlineMergeInputRef.current?.click()}
+                        className="p-1 rounded-xs text-[#6B7280] hover:bg-[#F1F5F9] hover:text-[#C81432] disabled:opacity-35 cursor-pointer"
+                      >
+                        <FileUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title="插入空白頁"
+                        disabled={isMutatingPages}
+                        onClick={() =>
+                          void runDirectPageMutation(
+                            (bytes) => insertBlankPdfPageBytes(bytes, activePageIndex),
+                            activePageIndex + 1
+                          )
+                        }
+                        className="p-1 rounded-xs text-[#6B7280] hover:bg-[#F1F5F9] hover:text-[#C81432] disabled:opacity-35 cursor-pointer"
+                      >
+                        <FilePlus2 className="h-3.5 w-3.5" />
+                      </button>
+                      {pdfPageUndoStack.length > 0 && (
+                        <button
+                          type="button"
+                          title={`復原頁面編輯 (${pdfPageUndoStack.length})`}
+                          disabled={isMutatingPages}
+                          onClick={() => void handleUndoDirectPageMutation()}
+                          className="p-1 rounded-xs text-[#6B7280] hover:bg-[#F1F5F9] hover:text-[#111827] disabled:opacity-35 cursor-pointer"
+                        >
+                          <Undo2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {selectedThumbPages.size > 0 && (
+                        <button
+                          type="button"
+                          title={`拆分匯出已勾選的 ${selectedThumbPages.size} 頁`}
+                          disabled={isMutatingPages}
+                          onClick={() => void handleInlineExtractSelected()}
+                          className="p-1 rounded-xs bg-[#FDF2F4] text-[#C81432] hover:bg-[#FCE7EB] disabled:opacity-35 cursor-pointer"
+                        >
+                          <Scissors className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </>
+                  )}
                   <button
-                    key={tab.id}
                     type="button"
-                    onClick={() => setLeftSidebarTab(tab.id)}
-                    className={`relative flex items-center justify-center gap-1 px-1 cursor-pointer transition-colors ${
-                      isActive
-                        ? 'bg-[#FDF2F4]/70 text-[#A80F28] font-semibold'
-                        : 'text-[#6B7280] hover:text-[#111827] hover:bg-[#F8FAFC]'
-                    }`}
+                    title="關閉左側面板"
+                    onClick={() => setShowLeftPane(false)}
+                    className="p-1 rounded-xs text-[#6B7280] hover:bg-[#F1F5F9] hover:text-[#111827] cursor-pointer"
                   >
-                    <span>{tab.label}</span>
-                    <span
-                      className={`font-mono text-[9.5px] px-1.5 py-0 rounded-full ${
-                        isActive
-                          ? 'bg-[#C81432] text-white'
-                          : 'bg-[#E5E7EB] text-[#6B7280]'
-                      }`}
-                    >
-                      {tab.count}
-                    </span>
-                    {isActive && (
-                      <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#C81432]" />
-                    )}
+                    <X className="h-3.5 w-3.5" />
                   </button>
-                );
-              })}
-            </div>
+                </div>
+              </div>
 
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
               {leftSidebarTab === 'layers' ? (
@@ -3091,39 +3830,128 @@ export function App() {
                   </div>
                 ))
               ) : (
-                docPages.map((p, idx) => (
-                  <button
-                    key={p.pageNumber}
-                    type="button"
-                    onClick={() => jumpToPage(idx)}
-                    className={`w-full p-2 rounded-sm border transition-all cursor-pointer ${
-                      activePageIndex === idx
-                        ? 'border-[#C81432] bg-[#E5E7EB]'
-                        : 'border-[#E5E7EB] bg-[#F1F5F9] hover:border-[#94A3B8]'
-                    }`}
-                  >
-                    <div className="aspect-[3/4] bg-[#E5E7EB] flex items-center justify-center overflow-hidden p-1">
-                      <VirtualThumbnail
-                        pdfDoc={activePdfDoc}
-                        pageNumber={p.pageNumber}
-                        cachedUrl={p.thumbnailUrl}
-                        ocgConfig={ocgConfig}
-                        ocgRevision={ocgRevision}
-                        alt={`Page ${p.pageNumber}`}
-                        onThumbnailReady={handleThumbnailReady}
-                      />
-                    </div>
-                    <div className="mt-1.5 font-mono text-[10px] text-[#6B7280]">
-                      {p.pageNumber}
-                    </div>
-                  </button>
-                ))
+                <div className="space-y-2">
+                  {docPages.map((p, idx) => {
+                    const isChecked = selectedThumbPages.has(idx);
+                    const isDropTarget =
+                      sidebarDropIndex === idx &&
+                      sidebarDragIndex !== null &&
+                      sidebarDragIndex !== idx;
+
+                    return (
+                      <div
+                        key={p.pageNumber}
+                        draggable={!isMutatingPages}
+                        onDragStart={() => setSidebarDragIndex(idx)}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          if (sidebarDragIndex !== null) setSidebarDropIndex(idx);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const from = sidebarDragIndex;
+                          setSidebarDragIndex(null);
+                          setSidebarDropIndex(null);
+                          if (from !== null && from !== idx) {
+                            void runDirectPageMutation(
+                              (bytes) => reorderPdfPageBytes(bytes, from, idx),
+                              idx
+                            );
+                          }
+                        }}
+                        onDragEnd={() => {
+                          setSidebarDragIndex(null);
+                          setSidebarDropIndex(null);
+                        }}
+                        onClick={() => jumpToPage(idx)}
+                        className={`group relative w-full p-2 rounded-sm border transition-all cursor-grab active:cursor-grabbing ${
+                          activePageIndex === idx
+                            ? 'border-[#C81432] bg-[#E5E7EB]'
+                            : 'border-[#E5E7EB] bg-[#F1F5F9] hover:border-[#94A3B8]'
+                        } ${isDropTarget ? 'border-t-4 border-t-[#C81432]' : ''}`}
+                      >
+                        {/* Hover/Checked Mini Controls */}
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className={`absolute top-2.5 right-2.5 z-10 flex items-center gap-0.5 rounded-xs bg-white/95 border border-[#CBD5E1] px-1 py-0.5 shadow-xs transition-opacity ${
+                            isChecked
+                              ? 'opacity-100'
+                              : 'opacity-0 group-hover:opacity-100'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            title="旋轉 90°"
+                            disabled={isMutatingPages}
+                            onClick={() =>
+                              void runDirectPageMutation((bytes) =>
+                                rotatePdfPageBytes(bytes, idx, 90)
+                              )
+                            }
+                            className="p-0.5 rounded-xs text-[#6B7280] hover:text-[#111827] disabled:opacity-30 cursor-pointer"
+                          >
+                            <RotateCw className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title="刪除此頁"
+                            disabled={isMutatingPages || docPages.length <= 1}
+                            onClick={() =>
+                              void runDirectPageMutation(
+                                (bytes) => deletePdfPageBytes(bytes, idx),
+                                Math.max(0, idx - 1)
+                              )
+                            }
+                            className="p-0.5 rounded-xs text-[#6B7280] hover:text-rose-600 disabled:opacity-25 cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title="勾選以便拆分"
+                            onClick={() =>
+                              setSelectedThumbPages((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(idx)) next.delete(idx);
+                                else next.add(idx);
+                                return next;
+                              })
+                            }
+                            className={`ml-0.5 h-3.5 w-3.5 rounded-xs border flex items-center justify-center cursor-pointer ${
+                              isChecked
+                                ? 'bg-[#C81432] border-[#C81432] text-white'
+                                : 'border-[#CBD5E1] bg-white'
+                            }`}
+                          >
+                            {isChecked && <Check className="h-2.5 w-2.5" />}
+                          </button>
+                        </div>
+
+                        <div className="aspect-[3/4] bg-[#E5E7EB] flex items-center justify-center overflow-hidden p-1">
+                          <VirtualThumbnail
+                            pdfDoc={activePdfDoc}
+                            pageNumber={p.pageNumber}
+                            cachedUrl={p.thumbnailUrl}
+                            ocgConfig={ocgConfig}
+                            ocgRevision={ocgRevision}
+                            alt={`Page ${p.pageNumber}`}
+                            onThumbnailReady={handleThumbnailReady}
+                          />
+                        </div>
+                        <div className="mt-1 font-mono text-[10px] text-center text-[#6B7280]">
+                          {p.pageNumber}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           </aside>
+          </>
         )}
 
-        {/* CENTER PANE: Document Canvas */}
+        {/* CENTER PANE: Document Canvas (Always visible on both mobile and desktop) */}
         <main
           ref={canvasContainerRef}
           onPointerDown={(e) => {
@@ -3181,9 +4009,7 @@ export function App() {
               if (firstPdf) void openPdfDocument(firstPdf);
             }
           }}
-          className={`${
-            mobilePane === 'canvas' ? 'flex' : 'hidden'
-          } lg:flex flex-1 min-w-0 flex-col bg-[#E5E7EB] overflow-auto relative ${
+          className={`flex flex-1 min-w-0 flex-col bg-[#E5E7EB] overflow-auto relative ${
             canvasToolMode === 'hand' &&
             activeTool !== 'annotate' &&
             activeTool !== 'measure'
@@ -3292,6 +4118,17 @@ export function App() {
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
                       開啟 PDF 檔案
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void createDemoSamplePdfFile().then((demoFile) =>
+                          openPdfDocument(demoFile)
+                        );
+                      }}
+                      className="rounded-sm border border-[#C81432] bg-[#FDF2F4] px-4 py-2 text-xs font-semibold text-[#A80F28] hover:bg-[#FCE7EB] cursor-pointer"
+                    >
+                      載入範例 PDF 試用
                     </button>
                     <button
                       type="button"
@@ -3587,10 +4424,36 @@ export function App() {
                         layers={annLayers}
                         activeLayerId={activeLayerId}
                         selectedAnnotationId={selectedAnnotationId}
-                        onSelectAnnotation={setSelectedAnnotationId}
-                        onAddAnnotation={(ann) =>
-                          setAnnotations((prev) => [...prev, ann])
-                        }
+                        onSelectAnnotation={(annId) => {
+                          setSelectedAnnotationId(annId);
+                          if (
+                            annId &&
+                            typeof window !== 'undefined' &&
+                            window.innerWidth < 1024
+                          ) {
+                            const target = annotations.find((a) => a.id === annId);
+                            if (
+                              annSubTool === 'select' ||
+                              !target ||
+                              target.kind === 'text' ||
+                              target.kind === 'note' ||
+                              target.kind === 'link' ||
+                              target.kind === 'stamp'
+                            ) {
+                              setShowRightPane(true);
+                            }
+                          }
+                        }}
+                        onAddAnnotation={(ann) => {
+                          setAnnotations((prev) => [...prev, ann]);
+                          if (
+                            typeof window !== 'undefined' &&
+                            window.innerWidth < 1024 &&
+                            (ann.kind === 'text' || ann.kind === 'note' || ann.kind === 'link')
+                          ) {
+                            setShowRightPane(true);
+                          }
+                        }}
                         onUpdateAnnotation={handleUpdateAnnotation}
                         onDeleteAnnotation={handleDeleteAnnotation}
                         activeMeasureKind={measureKind}
@@ -3612,6 +4475,55 @@ export function App() {
                         onAddRedaction={(box) =>
                           setRedactions((prev) => [...prev, box])
                         }
+                        onJumpToPage={jumpToPage}
+                      />
+                    )}
+
+                    {/* Interactive AcroForm Overlay */}
+                    {activeTool === 'forms' && (
+                      <FormPageOverlay
+                        pageIndex={idx}
+                        fields={formFields}
+                        createKind={formCreateKind}
+                        selectedFieldId={selectedFormFieldId}
+                        onSelectField={setSelectedFormFieldId}
+                        onUpdateFieldValue={(id, val) =>
+                          setFormFields((prev) =>
+                            prev.map((f) => (f.id === id ? { ...f, value: val } : f))
+                          )
+                        }
+                        onCreateFieldAt={handleCreateFormFieldAt}
+                      />
+                    )}
+
+                    {/* Interactive Native Text & Image Edit Overlay */}
+                    {activeTool === 'edit-content' && (
+                      <NativeEditOverlay
+                        pageIndex={idx}
+                        textBlocks={nativeTextBlocks}
+                        imageBlocks={nativeImageBlocks}
+                        selectedItemId={selectedNativeId}
+                        insertMode={nativeInsertMode}
+                        onSelectItem={(itemId) => {
+                          setSelectedNativeId(itemId);
+                          if (
+                            itemId &&
+                            typeof window !== 'undefined' &&
+                            window.innerWidth < 1024
+                          ) {
+                            setShowRightPane(true);
+                          }
+                        }}
+                        onAddNewTextAt={(pageIdx, nx, ny) => {
+                          handleAddNewNativeTextAt(pageIdx, nx, ny);
+                          if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                            setShowRightPane(true);
+                          }
+                        }}
+                        onRequestInsertImageAt={(pageIdx, nx, ny) => {
+                          pendingNewImagePosRef.current = { pageIndex: pageIdx, x: nx, y: ny };
+                          nativeNewImgInputRef.current?.click();
+                        }}
                       />
                     )}
                   </div>
@@ -3619,52 +4531,162 @@ export function App() {
               </div>
             )}
 
-          {/* Organize Mode Center Canvas */}
+          {/* Organize Mode Center Canvas (Full Interactive Grid Editor) */}
           {!isLoadingDoc && isOrganizeMode && orgPages.length > 0 && (
-            <div className="p-6 sm:p-8 flex flex-col items-center gap-6">
-              {orgPages.map((page, idx) => (
-                <div
-                  key={page.id}
-                  ref={(el) => {
-                    if (el) canvasPageRefs.current.set(idx, el);
-                    else canvasPageRefs.current.delete(idx);
-                  }}
-                  onClick={() => setActivePageIndex(idx)}
-                  style={{ width: `${Math.round((520 * zoom) / 100)}px`, maxWidth: '100%' }}
-                  className={`relative bg-white p-2 shadow-[0_4px_20px_rgba(0,0,0,0.12)] cursor-pointer ${
-                    activePageIndex === idx ? 'ring-2 ring-[#C81432]' : ''
-                  }`}
-                >
-                  <div className="absolute top-3 left-3 z-10 bg-[#F8F9FA]/85 text-[#A80F28] font-mono text-[10px] px-2 py-0.5 rounded-xs">
-                    第 {idx + 1} 頁 · {page.sourceFileName}
-                  </div>
-                  <div
-                    className="w-full transition-transform duration-300"
-                    style={{ transform: `rotate(${page.rotation}deg)` }}
+            <OrganizeGridCanvas
+              pages={orgPages}
+              activePageIndex={activePageIndex}
+              baseOrgSourceId={baseOrgSourceId}
+              activePdfDoc={activePdfDoc}
+              ocgConfig={ocgConfig}
+              ocgRevision={ocgRevision}
+              zoom={zoom}
+              isExporting={isExportingOrg}
+              onSetPages={setOrgPages}
+              onSelectActiveIndex={setActivePageIndex}
+              onAddMorePdfs={() => mergePdfInputRef.current?.click()}
+              onExportPdf={(onlySelected) => void handleExportOrganized(onlySelected)}
+              onApplyToCurrentDoc={handleApplyOrganizedToCurrentDoc}
+              onThumbnailReady={handleThumbnailReady}
+            />
+          )}
+
+          {/* Mobile In-Preview Floating Action Bar for Canvas Tools (< lg, never covers PDF center) */}
+          {activeFile && !isOrganizeMode && (
+            <div className="lg:hidden sticky bottom-3 mx-auto z-20 mt-auto pb-1.5 px-2 pointer-events-none max-w-full">
+              <div className="pointer-events-auto flex items-center gap-1 bg-[#2D2E32]/92 backdrop-blur-md border border-[#42434A] rounded-full px-2.5 py-1.5 shadow-xl text-[#ECE8E0] overflow-x-auto no-scrollbar">
+                {activeTool === 'edit-content' && (
+                  <>
+                    <button
+                      type="button"
+                      title="點選改原字/圖"
+                      onClick={() => setNativeInsertMode('select')}
+                      className={`p-1.5 rounded-full cursor-pointer ${nativeInsertMode === 'select' ? 'bg-[#C81432] text-white' : 'text-[#C8C3B8]'}`}
+                    >
+                      <MousePointer className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      title="點擊頁面插入文字"
+                      onClick={() => setNativeInsertMode('add-text')}
+                      className={`p-1.5 rounded-full cursor-pointer ${nativeInsertMode === 'add-text' ? 'bg-[#C81432] text-white' : 'text-[#C8C3B8]'}`}
+                    >
+                      <Type className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      title="點擊頁面插入圖片"
+                      onClick={() => setNativeInsertMode('add-image')}
+                      className={`p-1.5 rounded-full cursor-pointer ${nativeInsertMode === 'add-image' ? 'bg-[#C81432] text-white' : 'text-[#C8C3B8]'}`}
+                    >
+                      <FileImage className="h-4 w-4" />
+                    </button>
+                  </>
+                )}
+
+                {activeTool === 'annotate' && (
+                  <>
+                    {(
+                      [
+                        { id: 'select', label: '選取', icon: MousePointer },
+                        { id: 'highlight', label: '螢光筆', icon: Highlighter },
+                        { id: 'pen', label: '畫筆', icon: PenTool },
+                        { id: 'text', label: '文字', icon: Type },
+                        { id: 'note', label: '便利貼', icon: MessageSquare },
+                        { id: 'stamp', label: '圖章', icon: Stamp },
+                      ] as const
+                    ).map((sub) => {
+                      const SIcon = sub.icon;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          title={sub.label}
+                          onClick={() => {
+                            setAnnSubTool(sub.id);
+                            if (sub.id !== 'select') setAnnKind(sub.id);
+                          }}
+                          className={`p-1.5 rounded-full cursor-pointer ${annSubTool === sub.id ? 'bg-[#C81432] text-white' : 'text-[#C8C3B8]'}`}
+                        >
+                          <SIcon className="h-4 w-4" />
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                {activeTool === 'forms' && (
+                  <>
+                    <button
+                      type="button"
+                      title="新增文字欄"
+                      onClick={() => setFormCreateKind((k) => (k === 'text' ? null : 'text'))}
+                      className={`p-1.5 rounded-full cursor-pointer ${formCreateKind === 'text' ? 'bg-[#C81432] text-white' : 'text-[#C8C3B8]'}`}
+                    >
+                      <Type className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      title="新增核取方塊"
+                      onClick={() => setFormCreateKind((k) => (k === 'checkbox' ? null : 'checkbox'))}
+                      className={`p-1.5 rounded-full cursor-pointer ${formCreateKind === 'checkbox' ? 'bg-[#C81432] text-white' : 'text-[#C8C3B8]'}`}
+                    >
+                      <CheckSquare className="h-4 w-4" />
+                    </button>
+                  </>
+                )}
+
+                {activeTool === 'sign' && (
+                  <button
+                    type="button"
+                    title="開啟手寫簽名板"
+                    onClick={() => setShowSignaturePad(true)}
+                    className="p-1.5 rounded-full bg-[#C81432] text-white cursor-pointer"
                   >
-                    <VirtualThumbnail
-                      pdfDoc={
-                        page.sourceFileId === baseOrgSourceId
-                          ? activePdfDoc
-                          : null
-                      }
-                      pageNumber={page.sourcePageIndex + 1}
-                      cachedUrl={page.thumbnailUrl}
-                      ocgConfig={ocgConfig}
-                      ocgRevision={ocgRevision}
-                      alt={`Page ${idx + 1}`}
-                      className="w-full h-auto block"
-                      onThumbnailReady={handleThumbnailReady}
-                    />
-                  </div>
-                </div>
-              ))}
+                    <PenLine className="h-4 w-4" />
+                  </button>
+                )}
+
+                {(activeTool === 'edit-content' ||
+                  activeTool === 'annotate' ||
+                  activeTool === 'forms' ||
+                  activeTool === 'sign') && <div className="h-4 w-px bg-[#484A52] mx-0.5" />}
+
+                <button
+                  type="button"
+                  title="縮小"
+                  onClick={() => adjustZoomAnchored((z) => z - 15)}
+                  className="p-1.5 rounded-full text-[#C8C3B8] cursor-pointer"
+                >
+                  <ZoomOut className="h-4 w-4" />
+                </button>
+                <span className="font-mono text-[10px] px-1 text-[#F3EDE2]">{zoom}%</span>
+                <button
+                  type="button"
+                  title="放大"
+                  onClick={() => adjustZoomAnchored((z) => z + 15)}
+                  className="p-1.5 rounded-full text-[#C8C3B8] cursor-pointer"
+                >
+                  <ZoomIn className="h-4 w-4" />
+                </button>
+
+                <div className="h-4 w-px bg-[#484A52] mx-0.5" />
+
+                <button
+                  type="button"
+                  title={showRightPane ? '收合工具抽屜' : '展開工具選項／匯出'}
+                  onClick={() => setShowRightPane((v) => !v)}
+                  className={`p-1.5 rounded-full cursor-pointer ${showRightPane ? 'bg-white text-[#C81432]' : 'text-[#C8C3B8]'}`}
+                >
+                  <SlidersHorizontal className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           )}
 
-          {/* Adobe-style Floating Canvas HUD Pill */}
+          {/* Adobe-style Floating Canvas HUD Pill (Desktop lg+) */}
           {(docPages.length > 0 || orgPages.length > 0 || imgFiles.length > 0) && (
-            <div className="sticky bottom-4 mx-auto z-20 mt-auto pb-2 px-3 pointer-events-none">
+            <div className="hidden lg:block sticky bottom-4 mx-auto z-20 mt-auto pb-2 px-3 pointer-events-none">
               <div className="pointer-events-auto relative flex items-center gap-1 bg-[#2D2E32]/92 backdrop-blur-md border border-[#42434A] rounded-md px-2.5 py-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.5)] text-[#ECE8E0]">
                 {/* Select & Hand Pan */}
                 <button
@@ -3791,30 +4813,41 @@ export function App() {
           )}
         </main>
 
-        {/* RIGHT PANE: Tool Inspector */}
+        {/* RIGHT PANE: Bottom Sheet Drawer on mobile (< lg, preview stays visible above!), Docked Sidebar on desktop (lg+) */}
         {showRightPane && (
           <aside
-            className={`${
-              mobilePane === 'inspector' ? 'flex w-full' : 'hidden'
-            } lg:flex ${
+            className={`fixed inset-x-0 bottom-0 z-40 max-h-[48vh] rounded-t-xl shadow-[0_-8px_32px_rgba(0,0,0,0.22)] border-t border-[#CBD5E1] lg:static lg:z-auto lg:max-h-none lg:rounded-none lg:shadow-none lg:border-t-0 flex ${
               activeTool === 'translate' ? 'lg:w-[430px] xl:w-[470px]' : 'lg:w-80'
-            } shrink-0 flex-col bg-white border-l border-[#D1D5DB]`}
+            } shrink-0 flex-col bg-white lg:border-l lg:border-[#D1D5DB]`}
           >
-            <div className="relative h-9 shrink-0 px-4 border-b border-[#E5E7EB] flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.16em] text-[#C81432]">
-              <span>
+            <div className="lg:hidden flex justify-center pt-1.5 pb-0.5">
+              <span className="h-1 w-10 rounded-full bg-[#CBD5E1]" />
+            </div>
+            <div className="relative h-9 shrink-0 px-4 border-b border-[#E5E7EB] flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#A80F28]">
                 {TOOL_RIBBON.find((t) => t.id === activeTool)?.label}
               </span>
-              <button
-                type="button"
-                onClick={() => setIsToolPickerOpen((v) => !v)}
-                className="inline-flex items-center gap-1 text-[10px] text-[#1F2937] bg-[#E5E7EB] border border-[#CBD5E1] px-2 py-0.5 rounded-xs cursor-pointer"
-              >
-                切換工具
-                <ChevronDown className="h-3 w-3" />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  title="切換工具"
+                  onClick={() => setIsToolPickerOpen((v) => !v)}
+                  className="p-1 rounded-xs text-[#6B7280] hover:bg-[#F1F5F9] hover:text-[#111827] cursor-pointer"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="收合面板"
+                  onClick={() => setShowRightPane(false)}
+                  className="p-1 rounded-xs text-[#6B7280] hover:bg-[#F1F5F9] hover:text-[#111827] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
 
               {isToolPickerOpen && (
-                <div className="absolute right-3 top-9 z-30 w-48 bg-[#F9FAFB] border border-[#CBD5E1] shadow-xl rounded-sm py-1">
+                <div className="absolute right-3 top-9 z-30 w-48 bg-[#F9FAFB] border border-[#CBD5E1] shadow-xl rounded-sm py-1 max-h-[70vh] overflow-y-auto">
                   {TOOL_RIBBON.map((t) => {
                     const Icon = t.icon;
                     return (
@@ -3825,7 +4858,7 @@ export function App() {
                           setActiveTool(t.id);
                           setIsToolPickerOpen(false);
                         }}
-                        className={`w-full px-3 py-1.5 text-left text-xs font-sans normal-case tracking-normal flex items-center gap-2 cursor-pointer ${
+                        className={`w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 cursor-pointer ${
                           activeTool === t.id
                             ? 'bg-[#E5E7EB] text-[#A80F28]'
                             : 'text-[#374151] hover:bg-[#F1F5F9]'
@@ -3841,45 +4874,6 @@ export function App() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-5">
-              {/* Mobile Inline PDF Picker / Active File Card (< lg) */}
-              {activeTool !== 'img-to-pdf' && (
-                <div className="lg:hidden">
-                  {!activeFile ? (
-                    <button
-                      type="button"
-                      onClick={() => openPdfInputRef.current?.click()}
-                      className="w-full rounded-md border-2 border-dashed border-[#C81432]/50 bg-[#FDF2F4] py-4 px-4 flex flex-col items-center justify-center gap-1.5 text-center cursor-pointer"
-                    >
-                      <FolderOpen className="h-6 w-6 text-[#C81432]" />
-                      <span className="text-sm font-semibold text-[#111827]">
-                        點擊選擇 PDF 檔案
-                      </span>
-                      <span className="text-[11px] text-[#6B7280]">
-                        檔案完全於手機本機處理，不上傳雲端
-                      </span>
-                    </button>
-                  ) : (
-                    <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-[#111827]">
-                          {activeFile.name}
-                        </div>
-                        <div className="font-mono text-[10px] text-[#6B7280]">
-                          {formatBytes(activeFile.size)} · {totalSidebarPages} 頁
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setMobilePane('canvas')}
-                        className="shrink-0 rounded-sm border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-[11px] font-medium text-[#374151] cursor-pointer"
-                      >
-                        預覽頁面
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
               {globalError && (
                 <div className="flex items-start gap-2 border border-rose-500/40 bg-rose-50 p-3 rounded-sm text-xs text-rose-700">
                   <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -4693,9 +5687,12 @@ export function App() {
                         [
                           { id: 'select', label: '選取 / 編輯移動' },
                           { id: 'highlight', label: '螢光筆' },
+                          { id: 'pen', label: '自由畫筆' },
                           { id: 'text', label: '文字方塊' },
+                          { id: 'note', label: '便利貼註解' },
                           { id: 'arrow', label: '箭頭 Arrow' },
                           { id: 'cloud', label: '雲朵框 Cloud' },
+                          { id: 'link', label: '超連結 Link' },
                           { id: 'stamp', label: '工程圖章' },
                         ] as const
                       ).map((item) => (
@@ -4723,7 +5720,7 @@ export function App() {
                     {selectedAnn && (
                       <div className="bg-blue-50 border border-blue-200 rounded-sm p-2.5 space-y-2">
                         <div className="flex items-center justify-between text-xs">
-                          <span className="font-semibold text-blue-900">
+                            <span className="font-semibold text-blue-900">
                             已選取：{
                               selectedAnn.kind === 'highlight'
                                 ? '螢光筆'
@@ -4733,7 +5730,13 @@ export function App() {
                                     ? '箭頭'
                                     : selectedAnn.kind === 'cloud'
                                       ? '雲朵框'
-                                      : '工程圖章'
+                                      : selectedAnn.kind === 'pen'
+                                        ? '自由畫筆'
+                                        : selectedAnn.kind === 'note'
+                                          ? '便利貼註解'
+                                          : selectedAnn.kind === 'link'
+                                            ? '超連結'
+                                            : '工程圖章'
                             } (P.{selectedAnn.pageIndex + 1})
                           </span>
                           <div className="flex items-center gap-1">
@@ -4982,8 +5985,8 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Arrow & Cloud Stroke Width */}
-                    {(effectiveKind === 'arrow' || effectiveKind === 'cloud') && (
+                    {/* Arrow, Cloud & Pen Stroke Width */}
+                    {(effectiveKind === 'arrow' || effectiveKind === 'cloud' || effectiveKind === 'pen') && (
                       <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-sm p-2.5 space-y-1.5">
                         <div className="flex justify-between font-mono text-[10px] text-[#6B7280]">
                           <span>線條粗細</span>
@@ -5004,6 +6007,150 @@ export function App() {
                           }}
                           className="w-full accent-[#C81432]"
                         />
+                      </div>
+                    )}
+
+                    {/* Sticky Note Thread & Status Controls */}
+                    {effectiveKind === 'note' && (
+                      <div className="bg-[#FFFBEB] border border-amber-300 rounded-sm p-2.5 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono text-[10px] text-amber-800">
+                            便利貼註解內容
+                          </span>
+                          {selectedAnn && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateAnnotation(selectedAnn.id, {
+                                  status:
+                                    selectedAnn.status === 'resolved' ? 'open' : 'resolved',
+                                })
+                              }
+                              className={`px-2 py-0.5 rounded-xs text-[10px] font-semibold cursor-pointer ${
+                                selectedAnn.status === 'resolved'
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-amber-200 text-amber-900'
+                              }`}
+                            >
+                              {selectedAnn.status === 'resolved' ? '已解決 ✓' : '標記已解決'}
+                            </button>
+                          )}
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={selectedAnn ? selectedAnn.text ?? '' : annText}
+                          onChange={(e) => {
+                            if (selectedAnn) {
+                              handleUpdateAnnotation(selectedAnn.id, { text: e.target.value });
+                            } else {
+                              setAnnText(e.target.value);
+                            }
+                          }}
+                          placeholder="輸入便利貼內容..."
+                          className="w-full rounded-xs bg-white border border-amber-300 px-2 py-1.5 text-xs"
+                        />
+
+                        {selectedAnn && selectedAnn.kind === 'note' && (
+                          <div className="space-y-1.5 pt-1 border-t border-amber-200">
+                            <div className="font-mono text-[10px] text-amber-800">
+                              回覆紀錄 ({selectedAnn.replies?.length ?? 0})
+                            </div>
+                            {(selectedAnn.replies ?? []).map((rep) => (
+                              <div
+                                key={rep.id}
+                                className="bg-white/90 border border-amber-200 rounded-xs px-2 py-1 text-[11px]"
+                              >
+                                <div className="flex justify-between text-[9.5px] text-[#6B7280]">
+                                  <span>{rep.author}</span>
+                                  <span>{rep.createdAt}</span>
+                                </div>
+                                <div className="text-[#111827] mt-0.5">{rep.text}</div>
+                              </div>
+                            ))}
+                            <div className="flex gap-1.5">
+                              <input
+                                type="text"
+                                value={noteReplyDraft}
+                                onChange={(e) => setNoteReplyDraft(e.target.value)}
+                                placeholder="新增回覆..."
+                                className="flex-1 rounded-xs bg-white border border-amber-300 px-2 py-1 text-xs"
+                              />
+                              <button
+                                type="button"
+                                disabled={!noteReplyDraft.trim()}
+                                onClick={() => {
+                                  if (!noteReplyDraft.trim()) return;
+                                  const nextReplies = [
+                                    ...(selectedAnn.replies ?? []),
+                                    {
+                                      id: crypto.randomUUID(),
+                                      author: '我',
+                                      text: noteReplyDraft.trim(),
+                                      createdAt: new Date().toLocaleTimeString('zh-TW', {
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      }),
+                                    },
+                                  ];
+                                  handleUpdateAnnotation(selectedAnn.id, {
+                                    replies: nextReplies,
+                                  });
+                                  setNoteReplyDraft('');
+                                }}
+                                className="px-2 py-1 rounded-xs bg-amber-500 text-white text-xs font-medium disabled:opacity-40 cursor-pointer"
+                              >
+                                送出
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Hyperlink Target Controls */}
+                    {effectiveKind === 'link' && (
+                      <div className="bg-blue-50 border border-blue-200 rounded-sm p-2.5 space-y-2">
+                        <div className="font-mono text-[10px] text-blue-800">
+                          超連結目標（外部網址或頁碼跳轉）
+                        </div>
+                        {selectedAnn && selectedAnn.kind === 'link' ? (
+                          <>
+                            <input
+                              type="url"
+                              value={selectedAnn.linkUrl ?? ''}
+                              onChange={(e) =>
+                                handleUpdateAnnotation(selectedAnn.id, {
+                                  linkUrl: e.target.value,
+                                  targetPage: undefined,
+                                })
+                              }
+                              placeholder="https://example.com"
+                              className="w-full rounded-xs bg-white border border-blue-300 px-2 py-1 text-xs"
+                            />
+                            <div className="flex items-center gap-2 text-xs">
+                              <span className="text-blue-900 shrink-0">或跳至第</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={Math.max(1, docPages.length)}
+                                value={selectedAnn.targetPage ?? ''}
+                                onChange={(e) => {
+                                  const v = Number.parseInt(e.target.value, 10);
+                                  handleUpdateAnnotation(selectedAnn.id, {
+                                    targetPage: Number.isNaN(v) ? undefined : v,
+                                  });
+                                }}
+                                placeholder="頁碼"
+                                className="w-20 rounded-xs bg-white border border-blue-300 px-2 py-1 text-xs"
+                              />
+                              <span className="text-blue-900">頁</span>
+                            </div>
+                          </>
+                        ) : (
+                          <p className="text-[11px] text-blue-700">
+                            在左側頁面拖曳框選文字或區域即可建立超連結，並於此設定網址或跳轉頁碼。
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -5683,25 +6830,106 @@ export function App() {
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#D1D5DB]">
+                  <div className="space-y-2 pt-2 border-t border-[#D1D5DB]">
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={!activeFile}
+                        onClick={() => void handleExportDocx()}
+                        className="rounded-sm border border-[#C81432] bg-[#F1F5F9] py-2 text-xs text-[#A80F28] disabled:opacity-35 cursor-pointer"
+                      >
+                        匯出 Word (.docx)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeFile}
+                        onClick={() => void handleExportTxt()}
+                        className="rounded-sm border border-[#CBD5E1] bg-[#F1F5F9] py-2 text-xs text-[#1F2937] disabled:opacity-35 cursor-pointer"
+                      >
+                        匯出純文字 (.txt)
+                      </button>
+                    </div>
+
                     <button
                       type="button"
-                      disabled={!activeFile}
-                      onClick={() => void handleExportDocx()}
-                      className="rounded-sm border border-[#C81432] bg-[#F1F5F9] py-2 text-xs text-[#A80F28] disabled:opacity-35 cursor-pointer"
+                      disabled={!activeFile || isRunningOcr || isExportingOcrPdf}
+                      onClick={() => void handleExportSearchableOcrPdf(true)}
+                      className="w-full rounded-sm border border-[#C81432] bg-[#FDF2F4] hover:bg-[#FCE7EB] py-2 text-xs font-semibold text-[#A80F28] disabled:opacity-35 cursor-pointer"
                     >
-                      匯出 Word (.docx)
+                      {isExportingOcrPdf ? '正在寫入可搜尋文字層...' : '寫入文字層並套用到目前文件'}
                     </button>
+
                     <button
                       type="button"
-                      disabled={!activeFile}
-                      onClick={() => void handleExportTxt()}
-                      className="rounded-sm border border-[#CBD5E1] bg-[#F1F5F9] py-2 text-xs text-[#1F2937] disabled:opacity-35 cursor-pointer"
+                      disabled={!activeFile || isRunningOcr || isExportingOcrPdf}
+                      onClick={() => void handleExportSearchableOcrPdf(false)}
+                      className="brass-btn w-full rounded-sm py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-35 cursor-pointer"
                     >
-                      匯出純文字 (.txt)
+                      <Download className="h-3.5 w-3.5" />
+                      匯出可搜尋雙層 PDF
                     </button>
                   </div>
                 </div>
+              )}
+
+              {/* INSPECTOR 16: FORMS (AcroForm) */}
+              {activeTool === 'forms' && (
+                <FormInspector
+                  hasFile={Boolean(activeFile)}
+                  isLoading={isLoadingForms}
+                  isExporting={isExportingForm}
+                  fields={formFields}
+                  createKind={formCreateKind}
+                  selectedFieldId={selectedFormFieldId}
+                  flattenOnExport={flattenFormOnExport}
+                  onSetCreateKind={setFormCreateKind}
+                  onReloadFields={() => void handleScanFormFields()}
+                  onSelectField={(id) => {
+                    setSelectedFormFieldId(id);
+                    const found = formFields.find((f) => f.id === id);
+                    if (found) jumpToPage(found.pageIndex);
+                  }}
+                  onUpdateFieldMeta={(id, patch) =>
+                    setFormFields((prev) =>
+                      prev.map((f) => (f.id === id ? { ...f, ...patch } : f))
+                    )
+                  }
+                  onDeleteField={(id) => {
+                    setFormFields((prev) => prev.filter((f) => f.id !== id));
+                    if (selectedFormFieldId === id) setSelectedFormFieldId(null);
+                  }}
+                  onSetFlattenOnExport={setFlattenFormOnExport}
+                  onExportForm={(applyToDoc) => void handleExportForm(applyToDoc)}
+                />
+              )}
+
+              {/* INSPECTOR 17: NATIVE CONTENT EDIT (MuPDF) */}
+              {activeTool === 'edit-content' && (
+                <NativeEditInspector
+                  hasFile={Boolean(activeFile)}
+                  activePageNumber={activePageIndex + 1}
+                  isScanning={isScanningNative}
+                  isExporting={isExportingNative}
+                  exportProgress={nativeExportProgress}
+                  textBlocks={nativeTextBlocks}
+                  imageBlocks={nativeImageBlocks}
+                  selectedItemId={selectedNativeId}
+                  insertMode={nativeInsertMode}
+                  onSetInsertMode={setNativeInsertMode}
+                  onRescanPage={() => void handleScanNativePage(activePageIndex, true)}
+                  onUpdateTextBlock={(id, patch) =>
+                    setNativeTextBlocks((prev) =>
+                      prev.map((t) => (t.id === id ? { ...t, ...patch } : t))
+                    )
+                  }
+                  onReplaceImage={(id, f) => void handleReplaceNativeImage(id, f)}
+                  onUpdateImageBlock={(id, patch) =>
+                    setNativeImageBlocks((prev) =>
+                      prev.map((im) => (im.id === id ? { ...im, ...patch } : im))
+                    )
+                  }
+                  onExportEdited={(applyToDoc) => void handleExportNativeEdited(applyToDoc)}
+                />
               )}
 
               {/* INSPECTOR 15: TRANSLATE PDF */}
@@ -5777,6 +7005,42 @@ export function App() {
             </div>
           </aside>
         )}
+
+        {/* RIGHT ICON RAIL (Acrobat-style vertical tool icon bar, always visible on desktop) */}
+        <div
+          aria-label="右側工具圖標列"
+          className="hidden lg:flex w-10 shrink-0 flex-col items-center py-2 gap-1 bg-[#F3F4F6] border-l border-[#D1D5DB] overflow-y-auto no-scrollbar"
+        >
+          {TOOL_RIBBON.map((t) => {
+            const Icon = t.icon;
+            const isActive = showRightPane && activeTool === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                title={t.label}
+                onClick={() => {
+                  if (showRightPane && activeTool === t.id) {
+                    setShowRightPane(false);
+                  } else {
+                    setActiveTool(t.id);
+                    setShowRightPane(true);
+                  }
+                }}
+                className={`relative w-8 h-8 shrink-0 rounded-xs flex items-center justify-center transition-colors cursor-pointer ${
+                  isActive
+                    ? 'bg-white text-[#C81432] shadow-2xs border border-[#CBD5E1]'
+                    : 'text-[#6B7280] hover:bg-[#E5E7EB] hover:text-[#111827]'
+                }`}
+              >
+                {isActive && (
+                  <span className="absolute -right-1 top-1.5 bottom-1.5 w-[2.5px] rounded-l bg-[#C81432]" />
+                )}
+                <Icon className="h-4 w-4" />
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Floating Text Selection Translate Popover */}
@@ -5956,59 +7220,6 @@ export function App() {
           </div>
         </div>
       )}
-
-      {/* 4. Mobile Native Bottom Tab Bar (< lg) — Simplified 3 Tabs */}
-      <nav
-        aria-label="手機版導覽列"
-        className="lg:hidden shrink-0 bg-white border-t border-[#E5E7EB] grid grid-cols-3 pb-[env(safe-area-inset-bottom)]"
-      >
-        {(
-          [
-            {
-              id: 'tools',
-              label: '工具',
-              icon: LayoutGrid,
-              active: topView === 'tools' || topView === 'home',
-              onClick: () => setTopView('tools'),
-            },
-            {
-              id: 'canvas',
-              label: totalSidebarPages > 0 ? `預覽 (${totalSidebarPages})` : '預覽',
-              icon: Eye,
-              active: topView === 'document' && mobilePane !== 'inspector',
-              onClick: () => {
-                setTopView('document');
-                setMobilePane('canvas');
-              },
-            },
-            {
-              id: 'inspector',
-              label: '操作',
-              icon: SlidersHorizontal,
-              active: topView === 'document' && mobilePane === 'inspector',
-              onClick: () => {
-                setTopView('document');
-                setMobilePane('inspector');
-              },
-            },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={tab.onClick}
-              className={`py-2 flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
-                tab.active ? 'text-[#C81432]' : 'text-[#6B7280]'
-              }`}
-            >
-              <Icon className="h-5 w-5" />
-              <span className="text-[10px] font-medium">{tab.label}</span>
-            </button>
-          );
-        })}
-      </nav>
 
       {/* 5. Desktop Bottom Status Bar (lg+) */}
       <footer className="hidden lg:flex h-7 shrink-0 bg-[#F8F9FA] border-t border-[#D1D5DB] px-3 items-center justify-between font-mono text-[10px] text-[#6B7280]">

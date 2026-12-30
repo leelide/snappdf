@@ -1,6 +1,14 @@
-import { PDFDocument, rgb } from 'pdf-lib';
+import { PDFArray, PDFDocument, PDFName, PDFNumber, PDFString, rgb } from 'pdf-lib';
 
-export type AnnotationKind = 'highlight' | 'text' | 'arrow' | 'cloud' | 'stamp';
+export type AnnotationKind =
+  | 'highlight'
+  | 'text'
+  | 'arrow'
+  | 'cloud'
+  | 'stamp'
+  | 'pen'
+  | 'note'
+  | 'link';
 
 export interface PdfLayer {
   id: string;
@@ -18,6 +26,13 @@ export const DEFAULT_ANNOTATION_LAYER: PdfLayer = {
   opacity: 1,
 };
 
+export interface NoteReply {
+  id: string;
+  author: string;
+  text: string;
+  createdAt: string;
+}
+
 export interface PdfAnnotation {
   id: string;
   pageIndex: number; // 0-based
@@ -33,7 +48,15 @@ export interface PdfAnnotation {
   text?: string;
   color: string;
   opacity?: number; // mainly for highlight (default 0.38)
-  strokeWidth?: number; // for arrow & cloud (default 2.4)
+  strokeWidth?: number; // for arrow, cloud & pen (default 2.4)
+  // Freehand pen stroke points
+  points?: Array<{ x: number; y: number }>;
+  // Sticky note replies & status
+  replies?: NoteReply[];
+  status?: 'open' | 'resolved';
+  // Hyperlink target
+  linkUrl?: string;
+  targetPage?: number; // 1-based page number
   // Refined text box options
   fontSize?: number; // in pt (9..36, default 13)
   bold?: boolean;
@@ -162,7 +185,7 @@ async function renderOverlayToPng(
 }
 
 /**
- * Burns all visible annotations onto the PDF and returns a downloadable Blob.
+ * Burns visible annotations onto the PDF and writes clickable Link / Sticky Note PDF annotations.
  */
 export async function exportAnnotatedPdf(
   file: File,
@@ -178,13 +201,11 @@ export async function exportAnnotatedPdf(
     layerMap.set(layer.id, layer);
   }
 
-  // Only export annotations whose layer is visible
   const visibleAnnotations = annotations.filter((ann) => {
     const layer = layerMap.get(ann.layerId ?? DEFAULT_ANNOTATION_LAYER.id);
     return layer ? layer.visible : true;
   });
 
-  // Group annotations by page
   const byPage = new Map<number, PdfAnnotation[]>();
   for (const ann of visibleAnnotations) {
     const list = byPage.get(ann.pageIndex) ?? [];
@@ -215,9 +236,82 @@ export async function exportAnnotatedPdf(
           opacity: Math.min(1, Math.max(0.05, (item.opacity ?? 0.38) * layerOpacity)),
         });
       }
+
+      // Add native PDF Link annotations (/Subtype /Link)
+      if (item.kind === 'link') {
+        const rw = Math.max(12, (item.w ?? 0.18) * width);
+        const rh = Math.max(10, (item.h ?? 0.04) * height);
+        const rx = item.x * width;
+        const ry = height - item.y * height - rh;
+
+        let annotsArr = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+        if (!annotsArr) {
+          annotsArr = pdfDoc.context.obj([]);
+          page.node.set(PDFName.of('Annots'), annotsArr);
+        }
+
+        if (item.targetPage && item.targetPage >= 1 && item.targetPage <= pages.length) {
+          const targetPageRef = pages[item.targetPage - 1].ref;
+          const destArray = pdfDoc.context.obj([targetPageRef, PDFName.of('Fit')]);
+          const linkDict = pdfDoc.context.obj({
+            Type: 'Annot',
+            Subtype: 'Link',
+            Rect: [rx, ry, rx + rw, ry + rh],
+            Border: [0, 0, 0],
+            Dest: destArray,
+          });
+          annotsArr.push(pdfDoc.context.register(linkDict));
+        } else if (item.linkUrl?.trim()) {
+          const linkDict = pdfDoc.context.obj({
+            Type: 'Annot',
+            Subtype: 'Link',
+            Rect: [rx, ry, rx + rw, ry + rh],
+            Border: [0, 0, 0],
+            A: {
+              Type: 'Action',
+              S: 'URI',
+              URI: PDFString.of(item.linkUrl.trim()),
+            },
+          });
+          annotsArr.push(pdfDoc.context.register(linkDict));
+        }
+      }
+
+      // Add native PDF Sticky Note annotation (/Subtype /Text) so PDF readers show the comment thread
+      if (item.kind === 'note') {
+        const nx = item.x * width;
+        const ny = height - item.y * height;
+        const replyLines = (item.replies ?? []).map(
+          (r) => `[${r.author}]: ${r.text}`
+        );
+        const fullContent = [
+          item.text?.trim() || '便利貼註解',
+          item.status === 'resolved' ? '(已解決)' : '',
+          ...replyLines,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        let annotsArr = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+        if (!annotsArr) {
+          annotsArr = pdfDoc.context.obj([]);
+          page.node.set(PDFName.of('Annots'), annotsArr);
+        }
+
+        const textAnnot = pdfDoc.context.obj({
+          Type: 'Annot',
+          Subtype: 'Text',
+          Rect: [nx - 10, ny - 10, nx + 10, ny + 10],
+          Contents: PDFString.of(fullContent),
+          Name: PDFName.of('Comment'),
+          Open: false,
+          F: PDFNumber.of(4),
+        });
+        annotsArr.push(pdfDoc.context.register(textAnnot));
+      }
     }
 
-    // Draw text, arrows, clouds, and stamps via crisp 2x Canvas PNG overlay
+    // Draw text, arrows, clouds, stamps, pen strokes, link underlines, and note pins via crisp 2x Canvas PNG overlay
     const overlayItems = items.filter((i) => i.kind !== 'highlight');
     if (overlayItems.length > 0) {
       const pngBytes = await renderOverlayToPng(width, height, (ctx, w, h) => {
@@ -230,7 +324,37 @@ export async function exportAnnotatedPdf(
           ctx.fillStyle = item.color;
           ctx.lineWidth = item.strokeWidth ?? 2.2;
 
-          if (item.kind === 'arrow') {
+          if (item.kind === 'pen' && item.points && item.points.length >= 2) {
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            ctx.moveTo(item.points[0].x * w, item.points[0].y * h);
+            for (let i = 1; i < item.points.length; i++) {
+              ctx.lineTo(item.points[i].x * w, item.points[i].y * h);
+            }
+            ctx.stroke();
+          } else if (item.kind === 'link') {
+            const lx = item.x * w;
+            const ly = item.y * h;
+            const lw = (item.w ?? 0.18) * w;
+            const lh = (item.h ?? 0.04) * h;
+            ctx.strokeStyle = item.color || '#2563EB';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(lx, ly + lh);
+            ctx.lineTo(lx + lw, ly + lh);
+            ctx.stroke();
+          } else if (item.kind === 'note') {
+            const nx = item.x * w;
+            const ny = item.y * h;
+            ctx.fillStyle = item.status === 'resolved' ? '#10B981' : item.color || '#F59E0B';
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.roundRect(nx - 10, ny - 10, 20, 20, 4);
+            ctx.fill();
+            ctx.stroke();
+          } else if (item.kind === 'arrow') {
             const x1 = item.x * w;
             const y1 = item.y * h;
             const x2 = (item.x2 ?? item.x + 0.15) * w;

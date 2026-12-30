@@ -10,8 +10,11 @@ import {
   EyeOff,
   Highlighter,
   Layers,
+  Link2,
   Loader2,
   Lock,
+  MessageSquare,
+  PenTool,
   Pencil,
   Plus,
   Search,
@@ -53,6 +56,9 @@ const KIND_LABELS: Record<PdfAnnotation['kind'], string> = {
   arrow: '箭頭',
   cloud: '雲朵框',
   stamp: '圖章',
+  pen: '自由畫筆',
+  note: '便利貼',
+  link: '超連結',
 };
 
 function AnnotationKindIcon({ kind }: { kind: PdfAnnotation['kind'] }) {
@@ -67,6 +73,12 @@ function AnnotationKindIcon({ kind }: { kind: PdfAnnotation['kind'] }) {
       return <Cloud className="h-3 w-3 shrink-0 text-[#6B7280]" />;
     case 'stamp':
       return <Stamp className="h-3 w-3 shrink-0 text-[#6B7280]" />;
+    case 'pen':
+      return <PenTool className="h-3 w-3 shrink-0 text-[#6B7280]" />;
+    case 'note':
+      return <MessageSquare className="h-3 w-3 shrink-0 text-amber-600" />;
+    case 'link':
+      return <Link2 className="h-3 w-3 shrink-0 text-blue-600" />;
   }
 }
 
